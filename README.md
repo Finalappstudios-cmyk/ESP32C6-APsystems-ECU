@@ -13,6 +13,10 @@ This is a modified copy of
 shared for [issue 39](https://github.com/leaberry/ESP32C6-APsystems-ECU/issues/39#issuecomment-7969405151),
 where the full report is. It is based on v1.5.0 and is not merged with v1.5.1.
 
+**Recorder and dashboard:** [solar-dashboard](https://github.com/Finalappstudios-cmyk/solar-dashboard)
+records this ECU on your own Linux server and shows every panel, a day graph and a
+calendar on a web page.
+
 It has only been tested on one system: 22 QS1 inverters and an 8 MB ESP32-C6.
 It has not been tested with YC600, DS3 or QT2 inverters.
 
