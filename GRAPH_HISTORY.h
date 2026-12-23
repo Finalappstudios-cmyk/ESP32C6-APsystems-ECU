@@ -1,11 +1,12 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "INVERTER_LIMIT.h"
 class AsyncWebServerRequest;
 
 // Independent of energy accounting and every reporting integration.
 namespace graphHistory {
-constexpr uint8_t channels = 9;
+constexpr uint8_t channels = YC600_MAX_NUMBER_OF_INVERTERS; // one column per inverter slot
 constexpr uint16_t missing = UINT16_MAX;
 constexpr uint32_t daySeconds = 86400;
 constexpr uint32_t magic = 0x31485047; // GPH1, little endian

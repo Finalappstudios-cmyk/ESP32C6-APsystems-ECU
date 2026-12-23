@@ -17,7 +17,7 @@ bool mountStorage() {
 
 bool SPIFFS_read() {
   if (!mountStorage() || !finishConfigSave()) return false;
-  for (int i = 0; i < 9; ++i)
+  for (int i = 0; i < YC600_MAX_NUMBER_OF_INVERTERS; ++i)
     if (!recoverFile("/Inv_Prop" + String(i) + ".str")) return false;
   return recoverFile("/basisconfig.json") && recoverFile("/wificonfig.json") &&
          recoverFile("/mqttconfig.json") && settingsRestoreBoot() &&
@@ -27,6 +27,16 @@ bool SPIFFS_read() {
 
 bool writeStruct(String path, int slot) {
   return replaceBytes(path, (const uint8_t *)&Inv_Prop[slot], sizeof(inverters));
+}
+
+// Slot number from a name such as /Inv_Prop12.str (all digits, not only the first).
+int inverterFileSlot(const String &whichfile) {
+      const int start = 9; // strlen("/Inv_Prop")
+      const int stop = whichfile.indexOf(".str");
+      if (!whichfile.startsWith("/Inv_Prop") || stop <= start || stop - start > 2) return -1;
+      for (int i = start; i < stop; ++i) if (!isdigit((unsigned char)whichfile[i])) return -1;
+      const int slot = whichfile.substring(start, stop).toInt();
+      return slot < YC600_MAX_NUMBER_OF_INVERTERS ? slot : -1;
 }
 
 bool leesStruct(String whichfile) {
@@ -39,8 +49,9 @@ bool leesStruct(String whichfile) {
          return false;           
       } 
       // the file exists so we can open it for read
+      int ivn = inverterFileSlot(whichfile);
+      if (ivn < 0) return false;
       File configFile = SPIFFS.open(whichfile, "r");
-      int ivn = whichfile.substring(9,10).toInt();
 
       Serial.print(F( "leesStruct ivn = ")); Serial.println(String(ivn) );  
       Serial.print(F("reading ")); Serial.println(whichfile);
@@ -219,7 +230,8 @@ void printStruct( String bestand ) {
 //input String bestand = "/Inv_Prop" + String(x) + ".str";
       //String bestand = bestand + String(i) + ".str"
       //leesStruct(bestand); is done at boottime
-      int ivn = bestand.substring(9,10).toInt();
+      int ivn = inverterFileSlot(bestand);
+      if (ivn < 0) return;
       Serial.println("Inv_Prop[" + String(ivn) + "].invLocation = " + String(Inv_Prop[ivn].invLocation));     
       Serial.println("Inv_Prop[" + String(ivn) + "].invSerial = " + String(Inv_Prop[ivn].invSerial));
       Serial.println("Inv_Prop[" + String(ivn) + "].invID = " + String(Inv_Prop[ivn].invID)); 

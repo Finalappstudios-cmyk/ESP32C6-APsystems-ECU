@@ -25,7 +25,9 @@ struct {char invSerial[13];} Inv_Prop[2]={{"111111111111"},{"222222222222"}};
 #include "OPERATION.h"
 int main(){
   Operation op;
-  assert(consoleSlot("")==-1 && consoleSlot("abc")==-1 && consoleSlot("11;")==-1);
+  assert(consoleSlot("")==-1 && consoleSlot("abc")==-1 && consoleSlot("123;")==-1);
+  assert(consoleSlot("11;")==11 && consoleSlot("21")==21 && consoleSlot(";")==-1 && consoleSlot("7x")==-1);
+  assert(consoleSlot("99;")==INVERTER_POLL_ALL);
   assert(!operations.submit(Job::RebootInverter,-1) && !operations.busy());
   assert(operations.submit(Job::RebootInverter, consoleSlot("1;")));
   assert(!operations.submit(Job::Poll,0));

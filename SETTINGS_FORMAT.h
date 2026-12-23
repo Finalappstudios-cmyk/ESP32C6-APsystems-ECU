@@ -1,4 +1,5 @@
 #pragma once
+#include "INVERTER_LIMIT.h"
 #include "DEVICE_SETTINGS.h"
 #include "HA_MODEL.h"
 #include <ArduinoJson.h>
@@ -60,7 +61,7 @@ inline bool settingsFormatValid(JsonDocument &doc, int button, int led) {
       p["radioIEEE"]=="FFFFFFFFFFFFFFFF" || !settingsHex(p["sourceBoard"],12) ||
       !settingsHex(b["ECU_ID"],12) || !settingsText(b["fleetName"],48,1) ||
       !settingsText(b["userPwd"],32,1) || !settingsInt(b["schemaVersion"],3,3) ||
-      !settingsInt(b["inverterCount"],0,9) || !settingsInt(b["pollOffset"],-86400,86400) ||
+      !settingsInt(b["inverterCount"],0,YC600_MAX_NUMBER_OF_INVERTERS) || !settingsInt(b["pollOffset"],-86400,86400) ||
       !settingsInt(b["pollIntervalSeconds"],1,86400) || !b["Polling"].is<bool>() ||
       !b["sunspecEnabled"].is<bool>() || !b["flightRecorderEnabled"].is<bool>()) return false;
   if (!settingsText(w["pswd"],32,1) || !settingsText(w["gmtOffset"],4,1) ||

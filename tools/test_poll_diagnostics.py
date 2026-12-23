@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 root = Path(__file__).resolve().parents[1]
 code = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>

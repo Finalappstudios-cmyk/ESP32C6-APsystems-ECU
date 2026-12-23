@@ -7,7 +7,7 @@ static int8_t graphPending = -1;
 static graphHistory::Header graphRamHeader = {};
 static graphHistory::Cell *graphRam = nullptr;
 static bool graphRamHasSamples = false;
-static uint32_t graphLastSample[9] = {};
+static uint32_t graphLastSample[graphHistory::channels] = {};
 static uint32_t graphRoundUtc = 0;
 static uint32_t graphSkippedBusy = 0;
 static uint32_t graphAttemptDay = 0;
@@ -82,11 +82,11 @@ static bool graphReadHeader(File &file, graphHistory::Header &h) {
 }
 
 static bool graphReadRow(File &file, uint32_t step, graphHistory::Cell *row) {
-  uint8_t encoded[27];
+  uint8_t encoded[graphHistory::channels * 3];
   const size_t length = graphHistory::rowBytes(step);
   if (file.read(encoded, length) != length) return false;
   size_t offset = 0;
-  for (uint8_t i = 0; i < 9; ++i) {
+  for (uint8_t i = 0; i < graphHistory::channels; ++i) {
     memcpy(&row[i].watts, encoded + offset, 2); offset += 2;
     if (step >= 300) {
       row[i].weight = encoded[offset++];
@@ -197,9 +197,9 @@ static bool graphRoom(size_t bytes) {
 }
 
 static bool graphWriteRow(File &file, uint32_t step, const graphHistory::Cell *row, uint32_t &crc) {
-  uint8_t encoded[27];
+  uint8_t encoded[graphHistory::channels * 3];
   size_t n = 0;
-  for (uint8_t i = 0; i < 9; ++i) {
+  for (uint8_t i = 0; i < graphHistory::channels; ++i) {
     memcpy(encoded + n, &row[i].watts, 2); n += 2;
     if (step >= 300) encoded[n++] = row[i].weight;
   }
@@ -251,19 +251,19 @@ static bool graphSaveDay(graphHistory::Header source, File *input, uint32_t step
   }
   uint32_t next = 0;
   for (uint32_t bucket = 0; !copy && ok && bucket < output.count; ++bucket) {
-    uint32_t sums[9] = {}, weights[9] = {};
+    uint32_t sums[graphHistory::channels] = {}, weights[graphHistory::channels] = {};
     while (next < source.count && (next * source.step) / step == bucket) {
-      graphHistory::Cell row[9];
+      graphHistory::Cell row[graphHistory::channels];
       if (input) { if (!graphReadRow(*input, source.step, row)) { ok = false; break; } }
-      else memcpy(row, graphRam + next * 9, sizeof(row));
-      for (uint8_t i = 0; i < 9; ++i) if (row[i].weight) {
+      else memcpy(row, graphRam + next * graphHistory::channels, sizeof(row));
+      for (uint8_t i = 0; i < graphHistory::channels; ++i) if (row[i].weight) {
         sums[i] += static_cast<uint32_t>(row[i].watts) * row[i].weight;
         weights[i] += row[i].weight;
       }
       ++next;
     }
-    graphHistory::Cell result[9];
-    for (uint8_t i = 0; i < 9; ++i) result[i] = graphHistory::average(sums[i], weights[i]);
+    graphHistory::Cell result[graphHistory::channels];
+    for (uint8_t i = 0; i < graphHistory::channels; ++i) result[i] = graphHistory::average(sums[i], weights[i]);
     if (ok) ok = graphWriteRow(file, step, result, crc);
     if (bucket % 32 == 0) yield();
   }
@@ -299,13 +299,13 @@ static void graphStartDay(uint32_t day) {
   graphRamHasSamples = false;
   graphRamHeader = {graphHistory::magic, day, graphIdentity(), graphHistory::stepFor(pollIntervalSeconds), 0, 0};
   graphRamHeader.count = graphHistory::countFor(graphRamHeader.step);
-  const size_t bytes = graphRamHeader.count * 9 * sizeof(graphHistory::Cell);
+  const size_t bytes = graphRamHeader.count * graphHistory::channels * sizeof(graphHistory::Cell);
   if (ESP.getFreeHeap() < bytes + 48 * 1024) {
     graphProblem = "Detailed history paused: insufficient RAM."; return;
   }
   graphRam = static_cast<graphHistory::Cell *>(malloc(bytes));
   if (!graphRam) { graphProblem = "Detailed history paused: RAM allocation failed."; return; }
-  for (uint32_t i = 0; i < graphRamHeader.count * 9; ++i) graphRam[i] = {graphHistory::missing, 0};
+  for (uint32_t i = 0; i < graphRamHeader.count * graphHistory::channels; ++i) graphRam[i] = {graphHistory::missing, 0};
   if (identityChanged) memset(graphLastSample, 0, sizeof(graphLastSample));
 }
 
@@ -428,7 +428,7 @@ void graphRecord(uint8_t inverter) {
     const float power = Inv_Data[inverter].pw_total;
     if (isfinite(power) && power >= 0 && power < 10000.0f) {
       const uint32_t bucket = (utc % 86400) / graphRamHeader.step;
-      graphRam[bucket * 9 + inverter] = {static_cast<uint16_t>(lroundf(power)), 1};
+      graphRam[bucket * graphHistory::channels + inverter] = {static_cast<uint16_t>(lroundf(power)), 1};
       graphRamHasSamples = true;
       graphLastSample[inverter] = utc;
     }
@@ -454,7 +454,7 @@ void graphSendStatus(AsyncWebServerRequest *request) {
   doc["enabled"] = graphEnabled; doc["pending"] = graphPending != -1;
   doc["bytes"] = graphDiskBytes();
   doc["budget"] = graphHistory::budget;
-  doc["ram_bytes"] = graphRam ? graphRamHeader.count * 9 * sizeof(graphHistory::Cell) : 0;
+  doc["ram_bytes"] = graphRam ? graphRamHeader.count * graphHistory::channels * sizeof(graphHistory::Cell) : 0;
   doc["poll_seconds"] = pollIntervalSeconds;
   doc["utc"] = static_cast<uint32_t>(ecuUtcNow());
   doc["skipped_busy"] = graphSkippedBusy;
@@ -526,9 +526,9 @@ void graphSendDay(AsyncWebServerRequest *request) {
   AsyncResponseStream *response = request->beginResponseStream("application/json");
   response->printf("{\"day\":%lu,\"step\":%lu,\"values\":[", (unsigned long)day, (unsigned long)h.step);
   for (uint32_t n = 0; n < h.count; ++n) {
-    graphHistory::Cell row[9] = {};
+    graphHistory::Cell row[graphHistory::channels] = {};
     bool valid = true;
-    if (ram) memcpy(row, graphRam + n * 9, sizeof(row));
+    if (ram) memcpy(row, graphRam + n * graphHistory::channels, sizeof(row));
     else valid = graphReadRow(file, h.step, row);
     uint32_t watts = 0;
     const uint8_t begin = inverter < 0 ? 0 : inverter, end = inverter < 0 ? inverterCount : inverter + 1;

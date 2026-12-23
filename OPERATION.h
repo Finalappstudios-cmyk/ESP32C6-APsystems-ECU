@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include "INVERTER_LIMIT.h"
 
 // The AsyncTCP task can submit work while loop() is using the radio.
 // Only the producer writes the arguments, before publishing Ready.
@@ -70,6 +71,11 @@ struct RosterEdit {
   ~RosterEdit() { if (acquired) operations.finish(); }
 };
 
+// Accepts a 1- or 2-digit zero-based slot ("0".."21"), or INVERTER_POLL_ALL
+// ("99"), optionally followed by a single ';'. Anything else returns -1.
 inline int consoleSlot(const char *s) {
-  return s[0] >= '0' && s[0] <= '9' && (!s[1] || (s[1] == ';' && !s[2])) ? s[0]-'0' : -1;
+  const char *end = nullptr;
+  const int slot = parseInverterNumber(s, &end);
+  if (slot < 0 || !(!end[0] || (end[0] == ';' && !end[1]))) return -1;
+  return slot;
 }

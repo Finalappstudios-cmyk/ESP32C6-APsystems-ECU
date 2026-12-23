@@ -17,7 +17,7 @@ struct __attribute__((packed)) EnergyDayRecord {
   uint32_t dateKey; // YYYYMMDD
   uint32_t wh[YC600_MAX_NUMBER_OF_INVERTERS];
   uint32_t retired;
-  char serial[9][12];
+  char serial[YC600_MAX_NUMBER_OF_INVERTERS][12];
   uint32_t crc;
 };
 
@@ -111,10 +111,10 @@ static bool energyValidRecord(const EnergyDayRecord &record) {
 }
 
 
-// v1 records have only slot positions. Bind them to the current order before
+// v1 records (written by the 22-slot v1.4.21 build) have only slot positions. Bind them to the current order before
 // any edit can reuse a slot. New records carry their own serial mapping.
 struct __attribute__((packed)) LegacyEnergyDay {
-  uint32_t magic, dateKey, wh[9], crc;
+  uint32_t magic, dateKey, wh[YC600_MAX_NUMBER_OF_INVERTERS], crc;
 };
 static uint64_t retiredLifetime = 0;
 static uint32_t retiredToday = 0;
@@ -127,8 +127,8 @@ static void energyStamp(EnergyDayRecord &row) {
 }
 
 static void energyMap(EnergyDayRecord &row) {
-  uint32_t mapped[9] = {};
-  for (int i = 0; i < 9; ++i) {
+  uint32_t mapped[YC600_MAX_NUMBER_OF_INVERTERS] = {};
+  for (int i = 0; i < YC600_MAX_NUMBER_OF_INVERTERS; ++i) {
     int slot = 0;
     while (slot < inverterCount && memcmp(row.serial[i], Inv_Prop[slot].invSerial, 12)) ++slot;
     if (slot < inverterCount) mapped[slot] += row.wh[i];

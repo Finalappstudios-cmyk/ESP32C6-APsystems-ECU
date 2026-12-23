@@ -129,7 +129,7 @@ bool settingsBuildBackup(JsonDocument &doc) {
   // Export persisted inverter configuration; a half-written record is an error.
   Preferences limits; bool haveLimits=limits.begin(POWER_LIMIT_NAMESPACE,true);
   bool good=true;
-  for(int i=0;i<9 && good;++i) {
+  for(int i=0;i<YC600_MAX_NUMBER_OF_INVERTERS && good;++i) {
     String path="/Inv_Prop"+String(i)+".str";
     if(SPIFFS.exists(path+".pair") || SPIFFS.exists(path+".pair-old")) {good=false;break;}
     if(!SPIFFS.exists(path)) continue;
@@ -227,7 +227,7 @@ bool settingsApply(JsonDocument &doc) {
   radio.end(); if(!good) return false;
   Preferences limits;
   if(!limits.begin(POWER_LIMIT_NAMESPACE,false)) return false;
-  for(int i=0;i<9 && good;++i) {
+  for(int i=0;i<YC600_MAX_NUMBER_OF_INVERTERS && good;++i) {
     String path="/Inv_Prop"+String(i)+".str", key="maxPwr"+String(i);
     if((size_t)i<p["inverters"].size()) {
       JsonVariantConst item=p["inverters"][i];

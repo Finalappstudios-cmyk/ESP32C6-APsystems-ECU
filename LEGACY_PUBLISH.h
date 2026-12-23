@@ -6,7 +6,7 @@ struct LegacyOutbox {
   struct Reading {
     char topic[40], payload[512];
     bool retained, pending;
-  } readings[9] = {};
+  } readings[YC600_MAX_NUMBER_OF_INVERTERS] = {};
   bool retrying = false;
   uint32_t retryAt = 0;
 

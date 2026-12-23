@@ -106,6 +106,14 @@ server.on("/diagnostics/qt2", HTTP_GET, [](AsyncWebServerRequest *request) {
   qt2CaptureDownload(request);
 });
 
+server.on("/diagnostics/mesh", HTTP_GET, [](AsyncWebServerRequest *request) {
+  if (checkRemote(request->client()->remoteIP().toString())) { request->redirect("/denied"); return; }
+  if (!request->authenticate("admin", pswd)) { request->requestAuthentication(); return; }
+  AsyncWebServerResponse *response = request->beginResponse(200, "text/plain; charset=utf-8", meshReport());
+  response->addHeader("Cache-Control", "no-store");
+  request->send(response);
+});
+
 server.on("/diagnostics/download", HTTP_GET, [](AsyncWebServerRequest *request) {
   if (checkRemote(request->client()->remoteIP().toString())) { request->redirect("/denied"); return; }
   if (!request->authenticate("admin", pswd)) { request->requestAuthentication(); return; }

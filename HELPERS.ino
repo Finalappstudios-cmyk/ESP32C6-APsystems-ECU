@@ -42,9 +42,9 @@ void eventSend(byte what) {
 }
 
 int readInverterfiles() {
-  // we must try to read from 0 to 8 because in some situations there can be a gap
+  // try every slot because in some situations there can be a gap
   int count =0;
-  for (int x=0; x < 9; x++) 
+  for (int x=0; x < YC600_MAX_NUMBER_OF_INVERTERS; x++) 
   {
   String bestand = "/Inv_Prop" + String(x) + ".str";  
   //consoleOut("reading file " + bestand);

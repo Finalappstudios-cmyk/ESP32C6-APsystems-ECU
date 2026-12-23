@@ -9,6 +9,8 @@ form = 'bool handleForms(AsyncWebServerRequest *request) {\n' + form.split('// t
 server = (root / 'ASYSERVER.ino').read_text(encoding='utf-8')
 confirm = 'void confirm()' + server.split('void confirm()', 1)[1].split('double round2', 1)[0]
 harness = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <cassert>
 #include "WEB_NAVIGATION.h"
 #include <cstdio>
@@ -49,7 +51,7 @@ int main(){
  for(int slot:{0,1})for(int watts:{20,100,237,500}){
   AsyncWebServerRequest r{{{"INV",String(slot)},{"pMax",String(watts)}}};
   assert(handleForms(&r)&&r.status==0);
-  assert(actionFlag==240+slot&&desiredThrottle[slot]==watts);
+  assert(actionFlag==INVERTER_THROTTLE_FLAG_BASE+slot&&desiredThrottle[slot]==watts);
   assert(String(requestUrl)=="/inverter-details?inv="+String(slot));
   confirm();assert(toSend.find("location.href='/inverter-details?inv="+String(slot)+"'")!=std::string::npos);
  }

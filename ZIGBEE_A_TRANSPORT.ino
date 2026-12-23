@@ -8,6 +8,9 @@
  */
 
 #include "POLL_TELEMETRY.h"
+#include "QS1_PAIRING.h"
+#include "QS1_ROUTING.h"
+#include "QS1_MESH.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -16,6 +19,11 @@ extern uint16_t zbOperationalPan;
 bool rawRadioSetPan(uint16_t pan);
 void radioTraceObserve(const uint8_t *frame, uint8_t captured,
                        uint8_t channel, int8_t rssi, uint8_t lqi);
+
+// Set by the poll loop for the retry attempt (QS1 direct-poll experiment).
+bool apsPollDirectRetry = false;
+// Coordinator functions in use (QS1_MESH.h). Console: NETMODE=<0-63>, kept in NVS.
+volatile uint8_t meshMode = 0;
 
 namespace {
 constexpr uint8_t APS_CHANNEL = 16;
@@ -83,6 +91,19 @@ uint8_t rawNwkSequence = 0;
 uint8_t rawApsCounter = 0;
 uint8_t rawExtendedAddress[8] = {};
 uint32_t rawRxDropped = 0;
+SemaphoreHandle_t qs1RouteGate = nullptr;
+Qs1RouteWindow qs1RouteWindow;
+uint32_t qs1NormalRouteAt[YC600_MAX_NUMBER_OF_INVERTERS] = {};
+// Next hop toward each QS1, learned from the relay of its latest route request.
+uint16_t qs1LastRelay[YC600_MAX_NUMBER_OF_INVERTERS] = {};
+
+// Short address -> 64-bit address, learned from NWK headers that carry the
+// sender's IEEE address (route requests, link status). Route replies to a relay
+// use it. Only the radio worker task reads or writes this table.
+struct NwkIeeeEntry { uint16_t address; uint8_t ieee[8]; };
+constexpr uint8_t NWK_IEEE_ENTRIES = 32;
+NwkIeeeEntry nwkIeeeCache[NWK_IEEE_ENTRIES] = {};
+uint8_t nwkIeeeNext = 0;
 
 static uint8_t hexNibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -129,6 +150,33 @@ static bool serialBytesToText(const uint8_t uid[6], char serial[13]) {
   return true;
 }
 
+static void nwkIeeeLearn(const uint8_t *b, uint8_t captured) {
+  // PHY length, short/short MAC header with PAN compression, then NWK header.
+  if (!b || captured < 30 || (size_t)b[0] + 1 != captured) return;
+  if ((readLe16(b + 1) & ~uint16_t(0x1030)) != 0x8841) return;
+  const uint16_t fcf = readLe16(b + 10);
+  if (((fcf >> 2) & 0x0F) != 2 || !(fcf & 0x1000)) return;
+  const uint16_t source = readLe16(b + 14);
+  if (!pairValidAddress(source)) return;
+  const size_t at = 18 + ((fcf & 0x0800) ? 8 : 0);
+  if (at + 8 + 2 > captured) return;  // The FCS follows the NWK header.
+  for (NwkIeeeEntry &e : nwkIeeeCache) {
+    if (e.address == source) { memcpy(e.ieee, b + at, 8); return; }
+  }
+  NwkIeeeEntry &e = nwkIeeeCache[nwkIeeeNext];
+  nwkIeeeNext = (nwkIeeeNext + 1) % NWK_IEEE_ENTRIES;
+  e.address = source;
+  memcpy(e.ieee, b + at, 8);
+}
+
+static bool nwkIeeeLookup(uint16_t address, uint8_t ieee[8]) {
+  if (!pairValidAddress(address)) return false;
+  for (const NwkIeeeEntry &e : nwkIeeeCache) {
+    if (e.address == address) { memcpy(ieee, e.ieee, 8); return true; }
+  }
+  return false;
+}
+
 static bool radioPreference(const char *serial, uint32_t *value, bool write) {
   if (!serial || strlen(serial) != 12) return false;
   Preferences radioPrefs;
@@ -138,6 +186,133 @@ static bool radioPreference(const char *serial, uint32_t *value, bool write) {
   else *value = radioPrefs.getUInt(serial, 0);
   radioPrefs.end();
   return write ? saved : *value != 0;
+}
+
+// What is known about the route to each inverter. The radio worker writes it and
+// the poll loop reads it, both under meshMux.
+struct MeshNode {
+  uint16_t address, nextHop;                      // 0 = unknown
+  uint32_t heardAt, routeAt, statusAt, recordAt;  // millis()|1, 0 = never
+  int8_t rssi;
+  uint8_t costToUs;                               // how well it hears the ECU, 1-7
+  bool listsUs;
+  uint8_t linkCount, relayCount;
+  MeshLink links[MESH_MAX_LINKS];
+  uint16_t relays[MESH_MAX_RELAYS];
+  uint16_t asked, answered, tries, noAck, discoveries, routeReplies;
+};
+MeshNode meshNodes[YC600_MAX_NUMBER_OF_INVERTERS] = {};
+portMUX_TYPE meshMux = portMUX_INITIALIZER_UNLOCKED;
+uint8_t meshRequestId = 0;
+uint32_t meshStatusSentAt = 0, meshManySentAt = 0, meshAdoptAt = 0;
+uint16_t meshStatusSent = 0, meshManySent = 0, meshSendFailed = 0;
+uint16_t meshFaults = 0, meshFaultAddress = 0, meshFaultFrom = 0;
+uint8_t meshFaultCode = 0;
+
+bool meshRouteLost = false;  // a relay reported that it could not reach the ECU
+
+// Wi-Fi and the inverters share one radio. By default ordinary reception has the
+// lowest priority and only gets the time Wi-Fi leaves over, so replies are lost.
+void coexAckPriority(ieee802154_coex_event_t) __asm__("esp_coex_ieee802154_ack_pti_set");  // its header lacks extern "C"
+static void meshRadioPriority(bool replyDue) {
+  esp_ieee802154_coex_config_t c;
+  c.idle = IEEE802154_IDLE; c.txrx = IEEE802154_LOW; c.txrx_at = IEEE802154_MIDDLE;  // driver defaults
+  // Idle listening keeps its low priority outside a reply window: raising it all
+  // the time knocked the ECU off Wi-Fi.
+  if (meshMode & MESH_RADIO_FIRST) { c.txrx = IEEE802154_HIGH; c.txrx_at = IEEE802154_HIGH; }
+  if (replyDue && (meshMode & MESH_LISTEN_FIRST)) c.idle = IEEE802154_HIGH;
+  esp_ieee802154_set_coex_config(c);
+  coexAckPriority(meshMode & MESH_RADIO_FIRST ? IEEE802154_HIGH : IEEE802154_MIDDLE);
+}
+
+static int meshSlotByUid(const uint8_t *uid) {
+  uint8_t serial[6];
+  for (int i = 0; i < inverterCount; ++i)
+    if (pairSerialBytes(Inv_Prop[i].invSerial, serial) && !memcmp(serial, uid, 6)) return i;
+  return -1;
+}
+
+static MeshNode meshCopy(int which) {
+  portENTER_CRITICAL(&meshMux);
+  MeshNode copy = meshNodes[which];
+  portEXIT_CRITICAL(&meshMux);
+  return copy;
+}
+
+// Call with meshMux held.
+static MeshNode *meshByAddress(uint16_t address) {
+  if (!pairValidAddress(address)) return nullptr;
+  for (MeshNode &n : meshNodes) if (n.address == address) return &n;
+  return nullptr;
+}
+
+// Call with meshMux held. A new short address makes the old routes worthless.
+static void meshSetAddress(MeshNode &n, uint16_t address) {
+  if (n.address == address) return;
+  n.address = address;
+  n.nextHop = 0; n.routeAt = 0; n.relayCount = 0; n.recordAt = 0;
+}
+
+static void meshObserve(const RawRxFrame &f) {
+  NwkCommand c;
+  const bool command = nwkHeader(f.bytes, f.captured, 1, c);
+  if ((!command && !nwkHeader(f.bytes, f.captured, 0, c)) || c.pan != zbOperationalPan) return;
+  const int slot = c.ieee && c.ieee[0] == 0xFF && c.ieee[1] == 0xFF ? meshSlotByUid(c.ieee + 2) : -1;
+  const uint32_t now = f.receivedAt | 1;
+  bool newAddress = false, firstStatus = false;
+  portENTER_CRITICAL(&meshMux);
+  if (slot >= 0 && pairValidAddress(c.source)) {
+    newAddress = meshNodes[slot].address != c.source;
+    meshSetAddress(meshNodes[slot], c.source);
+  }
+  if (MeshNode *near = meshByAddress(c.macSource)) { near->heardAt = now; near->rssi = f.rssi; }
+  if (command) {
+    MeshNode *from = slot >= 0 ? &meshNodes[slot] : meshByAddress(c.source);
+    if (c.payload[0] == 0x08 && from && c.source == c.macSource) {
+      const int count = meshLinkStatus(c.payload, c.length, from->links, MESH_MAX_LINKS);
+      if (count >= 0) {
+        firstStatus = !from->statusAt;
+        from->linkCount = min(count, (int)MESH_MAX_LINKS);
+        from->statusAt = now;
+        from->listsUs = false; from->costToUs = 0;
+        for (uint8_t i = 0; i < from->linkCount; ++i)
+          if (from->links[i].address == 0) { from->listsUs = true; from->costToUs = from->links[i].costs & 7; }
+      }
+    } else if (c.payload[0] == 0x02 && c.length >= 8 && c.macDestination == 0 && pairLe16(c.payload + 3) == 0) {
+      if (MeshNode *target = meshByAddress(pairLe16(c.payload + 5))) {
+        target->nextHop = c.macSource; target->routeAt = now; ++target->routeReplies;
+      }
+    } else if (c.payload[0] == 0x05 && from && c.macDestination == 0 && c.destination == 0) {
+      const int count = meshRouteRecord(c.payload, c.length, from->relays, MESH_MAX_RELAYS);
+      if (count >= 0) {
+        from->relayCount = count; from->recordAt = now;
+        from->nextHop = c.macSource; from->routeAt = now;
+      }
+    } else if (c.payload[0] == 0x03 && c.length >= 4 && c.macDestination == 0) {
+      ++meshFaults; meshFaultCode = c.payload[1];
+      if (meshFaultCode == 0x0C) meshRouteLost = true;
+      meshFaultAddress = pairLe16(c.payload + 2); meshFaultFrom = c.source;
+    }
+  }
+  portEXIT_CRITICAL(&meshMux);
+  if (newAddress || firstStatus) {
+    char line[112];
+    snprintf(line, sizeof(line), "mesh inverter=%d addr=0x%04X via=0x%04X rssi=%d %s",
+             slot, c.source, c.macSource, f.rssi, firstStatus ? "first link status" : "address seen");
+    diagnosticsAppend(String(line));
+  }
+}
+
+// A telemetry reply shows the path the inverter used to reach the ECU.
+static void meshReplyFrom(uint16_t pan, uint16_t source, uint16_t macSource,
+                          const uint8_t *asdu, size_t length) {
+  if (pan != zbOperationalPan || length < 6 || !pairValidAddress(source)) return;
+  const int slot = meshSlotByUid(asdu);
+  if (slot < 0) return;
+  portENTER_CRITICAL(&meshMux);
+  meshSetAddress(meshNodes[slot], source);
+  if (pairValidAddress(macSource)) { meshNodes[slot].nextHop = macSource; meshNodes[slot].routeAt = millis() | 1; }
+  portEXIT_CRITICAL(&meshMux);
 }
 
 static bool radioTransmit(const uint8_t *frame, size_t bytes, bool cca,
@@ -158,6 +333,7 @@ static bool radioTransmit(const uint8_t *frame, size_t bytes, bool cca,
   bool completed = false;
   bool ok = false;
   uint8_t attempts = 0;
+  uint8_t noAckRetries = 0;
   // Wi-Fi and 802.15.4 share the C6 RF path. A coexistence or CCA rejection
   // is transient, so retry locally instead of dropping an APS command/ACK.
   for (attempts = 1; attempts <= 12 && !ok; ++attempts) {
@@ -174,20 +350,29 @@ static bool radioTransmit(const uint8_t *frame, size_t bytes, bool cca,
     bool transient = start == ESP_OK && completed &&
         (rawTxFailure == ESP_IEEE802154_TX_ERR_CCA_BUSY ||
          rawTxFailure == ESP_IEEE802154_TX_ERR_COEXIST);
+    // An unacknowledged unicast is resent up to macMaxFrameRetries (3) times,
+    // as a Zigbee MAC does. The raw ESP-IDF driver leaves that to the caller.
+    if (!transient && start == ESP_OK && completed && noAckRetries < 3 &&
+        (rawTxFailure == ESP_IEEE802154_TX_ERR_NO_ACK ||
+         rawTxFailure == ESP_IEEE802154_TX_ERR_INVALID_ACK)) {
+      ++noAckRetries;
+      transient = true;
+    }
     if (!transient) break;
     vTaskDelay(pdMS_TO_TICKS(3 + attempts * 2));
   }
   if (!ok) {
     pollDiagnosticsCount(PD_TX_FAIL);
-    char line[128];
-    snprintf(line, sizeof(line), "802.15.4 TX %s failed start=%s done=%u reason=%d",
+    char line[144];
+    snprintf(line, sizeof(line), "802.15.4 TX %s failed start=%s done=%u reason=%d%s no_ack_retries=%u",
              reason ? reason : "frame", esp_err_to_name(start), completed,
-             rawTxFailure);
+             rawTxFailure, rawTxFailure == ESP_IEEE802154_TX_ERR_NO_ACK ? " (no ack)" : "",
+             noAckRetries);
     diagnosticsAppend(String(line));
   } else if (attempts > 1) {
-    char line[112];
-    snprintf(line, sizeof(line), "802.15.4 TX %s succeeded after %u attempts",
-             reason ? reason : "frame", attempts);
+    char line[128];
+    snprintf(line, sizeof(line), "802.15.4 TX %s succeeded after %u attempts (no_ack_retries=%u)",
+             reason ? reason : "frame", attempts, noAckRetries);
     diagnosticsAppend(String(line));
   }
   xSemaphoreGive(rawTxMutex);
@@ -240,14 +425,19 @@ static bool sendApsAck(uint16_t pan, uint16_t macDestination,
 static RawReassembly *sessionFor(uint16_t pan, uint16_t source,
                                  uint8_t counter, uint16_t cluster,
                                  bool create) {
-  RawReassembly *oldest = &rawSessions[0];
+  RawReassembly *available = nullptr;
+  RawReassembly *oldest = nullptr;
+  const uint32_t now = millis();
   for (RawReassembly &s : rawSessions) {
     if (s.active && s.pan == pan && s.nwkSource == source &&
         s.counter == counter && s.cluster == cluster) return &s;
-    if (!s.active) oldest = &s;
-    else if (s.updatedAt < oldest->updatedAt) oldest = &s;
+    if (!s.active) available = &s;
+    else if (!oldest || uint32_t(now - s.updatedAt) > uint32_t(now - oldest->updatedAt))
+      oldest = &s;
   }
   if (!create) { pollDiagnosticsCount(PD_FRAGMENT_MISS); return nullptr; }
+  // Preserve unfinished responses whenever a free buffer exists.
+  if (available) oldest = available;
   if (oldest->active) pollDiagnosticsCount(PD_FRAGMENT_EVICT);
   memset(oldest, 0, sizeof(*oldest));
   oldest->active = true;
@@ -369,6 +559,7 @@ static void processApsFrame(const RawRxFrame &rx) {
     frame.lqi = rx.lqi;
     frame.len = payloadLength;
     memcpy(frame.data, b + p, payloadLength);
+    if (cluster == 0x0106) meshReplyFrom(pan, nwkSource, macSource, frame.data, payloadLength);
     if (pairTransportAsdu(frame.pan,frame.source,frame.cluster,frame.data,frame.len,frame.receivedAt)) {
       if (apsFcf & 0x40) sendApsAck(pan,macSource,nwkSource,destEp,sourceEp,cluster,profile,counter,0,0);
       return;
@@ -422,10 +613,69 @@ static void processApsFrame(const RawRxFrame &rx) {
   if ((session->receivedMask & wantedMask) == wantedMask) deliverAsdu(session);
 }
 
+static bool processQs1Route(const RawRxFrame &frame) {
+  Qs1RouteRequest request;
+  if (frame.channel != APS_CHANNEL || !qs1RouteRequest(frame.bytes, frame.captured, request) ||
+      !qs1RouteGate || xSemaphoreTake(qs1RouteGate, 0) != pdTRUE) return false;
+  bool allowed=false;
+  uint16_t pan=rawCurrentPan;
+  int slot=-1; const char *peerState="-";
+  uint8_t ecu[6]={};
+  if (qs1RouteWindow.active) {
+    allowed=qs1RouteWindow.accept(request,frame.receivedAt,millis());
+    pan=qs1RouteWindow.pan; memcpy(ecu,qs1RouteWindow.ecu,6);
+  } else if (!pairReceiveActive() && !rawPromiscuous) {
+    // Normal operation answers any configured QS1 on the current PAN, as the
+    // original ECU's coordinator did; a saved peer is no longer required.
+    for (int i=0;i<inverterCount;++i) {
+      uint8_t uid[6]; uint16_t savedPan=0,savedSource=0;
+      if (Inv_Prop[i].invType!=1 || !pairSerialBytes(Inv_Prop[i].invSerial,uid) ||
+          memcmp(uid,request.serial,6) || request.pan!=pan) continue;
+      slot=i;
+      if (pairValidAddress(request.sender)) qs1LastRelay[i]=request.sender;
+      peerState=!apsRadioLoadPeer(Inv_Prop[i].invSerial,&savedPan,&savedSource) ? "none" :
+                (savedPan==pan && savedSource==request.source) ? "match" : "differs";
+      if (qs1NormalRouteAt[i] && millis()-qs1NormalRouteAt[i]<500) break;
+      char text[13]; ECU_REVERSE().toCharArray(text,sizeof(text));
+      allowed=apsSerialToBcd(text,ecu);
+      if (allowed) qs1NormalRouteAt[i]=millis();
+      break;
+    }
+  }
+  char line[208];
+  char serialText[13];
+  snprintf(serialText,sizeof(serialText),"%02X%02X%02X%02X%02X%02X",request.serial[0],request.serial[1],
+           request.serial[2],request.serial[3],request.serial[4],request.serial[5]);
+  if (allowed && pan==rawCurrentPan) {
+    uint8_t reply[64];
+    uint8_t relayIeee[8];
+    const bool viaRelay = request.pan==pan && request.sender!=request.source;
+    const bool relayKnown = viaRelay && nwkIeeeLookup(request.sender,relayIeee);
+    size_t n=qs1RouteReply(reply,sizeof(reply),request,pan,ecu,++rawMacSequence,++rawNwkSequence,
+                           relayKnown ? relayIeee : nullptr);
+    bool sent=n && radioTransmit(reply,n,true,"QS1 route reply");
+    snprintf(line,sizeof(line),"QS1 route src=%04X relay=%04X rx_pan=%04X reply_pan=%04X reply_to=%04X%s request=%u serial=%s slot=%d peer=%s result=%s",
+             request.source,request.sender,request.pan,pan,viaRelay?request.sender:request.source,
+             viaRelay ? (relayKnown ? " (relay, ieee known)" : " (relay, no ieee)") : "",
+             request.request,serialText,slot+1,peerState,sent?"sent":"TX-failed");
+  } else {
+    snprintf(line,sizeof(line),"QS1 route src=%04X relay=%04X rx_pan=%04X request=%u serial=%s slot=%d result=not-answered",
+             request.source,request.sender,request.pan,request.request,serialText,slot+1);
+  }
+  diagnosticsAppend(String(line));
+  xSemaphoreGive(qs1RouteGate);
+  // Requests on the broadcast PAN were never decoded before; keep passing them
+  // on so the pairing trace still records them.
+  return request.pan != 0xFFFF;
+}
+
 static void rawWorker(void *) {
   RawRxFrame frame;
   for (;;) {
     if (xQueueReceive(rawRxQueue, &frame, portMAX_DELAY) == pdTRUE) {
+      if (frame.channel == APS_CHANNEL) nwkIeeeLearn(frame.bytes, frame.captured);
+      if (frame.channel == APS_CHANNEL) meshObserve(frame);
+      if (processQs1Route(frame)) continue;
       pollDiagnosticsCount(PD_RX);
       pairTransportObserve(frame.bytes,frame.captured,frame.receivedAt);
       radioTraceObserve(frame.bytes, frame.captured, frame.channel,
@@ -452,7 +702,21 @@ static bool submitRawAps(uint16_t requestedDestination, uint8_t dstEp,
                   ? -1 : apsFindInverter(requestedDestination, nullptr);
   const bool directed = isPowerControl(cluster, asdu, asduLength);
   uint16_t destination = 0xFFFF;
+  uint16_t macDestination = 0xFFFF;
   uint16_t pan = rawCurrentPan;
+  // Experiment: a QS1 poll retry goes directly to the inverter's saved address.
+  bool qs1Direct = false;
+  if (!directed && apsPollDirectRetry && which >= 0 && Inv_Prop[which].invType == 1 &&
+      cluster == 0x0006 && asduLength >= 10 && asdu[6] == 0xFB && asdu[7] == 0xFB &&
+      asdu[9] == 0xBB) {
+    uint32_t peer = 0;
+    if (radioPreference(Inv_Prop[which].invSerial, &peer, false) &&
+        (peer >> 16) && (peer >> 16) != 0xFFFF && pairValidAddress(peer & 0xFFFF)) {
+      qs1Direct = true;
+      destination = peer & 0xFFFF;
+      macDestination = pairValidAddress(qs1LastRelay[which]) ? qs1LastRelay[which] : destination;
+    }
+  }
   if (directed) {
     // Legacy short IDs alone are not unique across PANs. Refuse ambiguity.
     int matches = 0;
@@ -477,6 +741,7 @@ static bool submitRawAps(uint16_t requestedDestination, uint8_t dstEp,
       }
     }
     destination = peer & 0xFFFF;
+    macDestination = destination;
     pan = peer >> 16;
   }
   apsExpectedWhich = which;
@@ -512,11 +777,12 @@ static bool submitRawAps(uint16_t requestedDestination, uint8_t dstEp,
 
   uint8_t frame[128] = {};
   size_t p = 0;
-  frame[p++] = directed ? 0x61 : 0x41;  // Request MAC ACK for unicast.
+  const bool unicast = directed || qs1Direct;
+  frame[p++] = unicast ? 0x61 : 0x41;  // Request MAC ACK for unicast.
   frame[p++] = 0x88;
   frame[p++] = ++rawMacSequence;
   putLe16(frame, p, pan);
-  putLe16(frame, p, destination);
+  putLe16(frame, p, macDestination);
   putLe16(frame, p, 0x0000);
 
   putLe16(frame, p, 0x1008);  // NWK data with source IEEE address.
@@ -527,7 +793,7 @@ static bool submitRawAps(uint16_t requestedDestination, uint8_t dstEp,
   memcpy(frame + p, rawExtendedAddress, sizeof(rawExtendedAddress));
   p += sizeof(rawExtendedAddress);
 
-  frame[p++] = directed ? 0x00 : 0x08;  // APS unicast / broadcast delivery.
+  frame[p++] = unicast ? 0x00 : 0x08;  // APS unicast / broadcast delivery.
   frame[p++] = dstEp;
   putLe16(frame, p, cluster);
   putLe16(frame, p, 0x0F05);
@@ -542,8 +808,8 @@ static bool submitRawAps(uint16_t requestedDestination, uint8_t dstEp,
   if (pairReceiveActive()) pairTraceTx(cluster, asdu, asduLength, sentAt, ok, ok ? 0 : (rawTxFailure ? rawTxFailure : -1));
   char line[176];
   snprintf(line, sizeof(line),
-           "APS raw TX pan=0x%04X logical_dst=0x%04X target=%d radio_dst=0x%04X cluster=0x%04X len=%u opts=0x%02X result=%s",
-           pan, requestedDestination, which, destination, cluster, asduLength, options,
+           "APS raw TX pan=0x%04X logical_dst=0x%04X target=%d radio_dst=0x%04X mac_dst=0x%04X%s cluster=0x%04X len=%u opts=0x%02X result=%s",
+           pan, requestedDestination, which, destination, macDestination, qs1Direct ? " qs1-direct" : "", cluster, asduLength, options,
            ok ? "OK" : "FAILED");
   diagnosticsAppend(String(line));
   return ok;
@@ -659,34 +925,137 @@ bool rawRadioSetPromiscuous(bool enabled) {
 
 bool rawRadioStart() {
   if (rawRadioStarted) return true;
+  meshLoadMode();
   apsRxQueue = xQueueCreate(12, sizeof(ApsRxFrame));
   rawRxQueue = xQueueCreate(RAW_RX_QUEUE_DEPTH, sizeof(RawRxFrame));
   rawTxMutex = xSemaphoreCreateMutex();
   rawTxDone = xSemaphoreCreateBinary();
-  if (!apsRxQueue || !rawRxQueue || !rawTxMutex || !rawTxDone) return false;
+  if (!qs1RouteGate) qs1RouteGate = xSemaphoreCreateMutex();
+  if (!apsRxQueue || !rawRxQueue || !rawTxMutex || !rawTxDone || !qs1RouteGate) return false;
 
   esp_err_t enabled = esp_ieee802154_enable();
   if (enabled != ESP_OK) return false;
   esp_err_t coexist = esp_coex_wifi_i154_enable();
   esp_ieee802154_set_channel(APS_CHANNEL);
+  meshRadioPriority(false);
+  // Transmit at the chip's maximum (+20 dBm) instead of relying on the
+  // library default: inverters are far from the ECU on this installation.
+  const int8_t defaultTxPower = esp_ieee802154_get_txpower();
+  const esp_err_t txPowerSet = esp_ieee802154_set_txpower(20);
+  const int8_t activeTxPower = esp_ieee802154_get_txpower();
   esp_ieee802154_set_coordinator(true);
   esp_ieee802154_set_rx_when_idle(true);
   rawRadioSetPan(zbOperationalPan);
   rawRadioSetPromiscuous(false);
 
-  if (!settingsRadioAddress(rawExtendedAddress) ||
-      esp_ieee802154_set_extended_address(rawExtendedAddress) != ESP_OK) return false;
+  if (!settingsRadioAddress(rawExtendedAddress)) return false;
+  // Experiment: identify as the original APsystems coordinator did. Its CC2530
+  // firmware wrote ZCD_NV_EXTADDR = FFFF + reversed ECU ID (air byte order).
+  bool legacyIeee = false;
+  {
+    char text[13]; uint8_t ecu[6];
+    ECU_REVERSE().toCharArray(text, sizeof(text));
+    if (apsSerialToBcd(text, ecu)) {
+      rawExtendedAddress[0] = 0xFF; rawExtendedAddress[1] = 0xFF;
+      memcpy(rawExtendedAddress + 2, ecu, 6);
+      legacyIeee = true;
+    }
+  }
+  if (esp_ieee802154_set_extended_address(rawExtendedAddress) != ESP_OK) return false;
 
   if (xTaskCreate(rawWorker, "aps_raw_radio", 6144, nullptr, 6,
                   &rawWorkerHandle) != pdPASS) return false;
   rawRadioStarted = esp_ieee802154_receive() == ESP_OK;
-  char line[160];
+  char line[240];
   snprintf(line, sizeof(line),
-           "native 802.15.4 start channel=%u pan=0x%04X coex=%s result=%s",
+           "native 802.15.4 start channel=%u pan=0x%04X coex=%s txpower=%d dBm (default %d, set %s) ieee=%02X%02X%02X%02X%02X%02X%02X%02X%s result=%s",
            APS_CHANNEL, rawCurrentPan, esp_err_to_name(coexist),
+           activeTxPower, defaultTxPower, esp_err_to_name(txPowerSet),
+           rawExtendedAddress[0], rawExtendedAddress[1], rawExtendedAddress[2], rawExtendedAddress[3],
+           rawExtendedAddress[4], rawExtendedAddress[5], rawExtendedAddress[6], rawExtendedAddress[7],
+           legacyIeee ? " (legacy)" : "",
            rawRadioStarted ? "OK" : "FAILED");
   diagnosticsAppend(String(line));
+  consoleOut(String(line));
   return rawRadioStarted;
+}
+
+bool qs1RoutingBegin(const uint8_t *uid,const uint8_t *ecu,uint16_t pan) {
+  if (!qs1RouteGate) qs1RouteGate=xSemaphoreCreateMutex();
+  if (!qs1RouteGate || xSemaphoreTake(qs1RouteGate,pdMS_TO_TICKS(1000))!=pdTRUE) return false;
+  qs1RouteWindow.begin(uid,ecu,pan,millis());
+  xSemaphoreGive(qs1RouteGate); return true;
+}
+
+uint16_t qs1RoutingSource() {
+  if (!qs1RouteGate || xSemaphoreTake(qs1RouteGate,pdMS_TO_TICKS(1000))!=pdTRUE) return 0;
+  uint16_t source=qs1RouteWindow.conflict?0:qs1RouteWindow.source;
+  xSemaphoreGive(qs1RouteGate); return source;
+}
+
+void qs1RoutingEnd() {
+  if (!qs1RouteGate) return;
+  // Wait for the worker's last reply before restoring filters or another PAN.
+  xSemaphoreTake(qs1RouteGate,portMAX_DELAY);
+  qs1RouteWindow.active=false;
+  xSemaphoreGive(qs1RouteGate);
+}
+
+// Only the QS1 pairing path uses these settings and this packet builder.
+bool rawQs1Reception(uint16_t pan, bool unfiltered) {
+  if (!rawRadioStarted || !rawTxMutex ||
+      xSemaphoreTake(rawTxMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+  bool ok = esp_ieee802154_sleep() == ESP_OK;
+  ok = ok && rawRadioSetPan(pan) && rawRadioSetPromiscuous(unfiltered);
+  ok = ok && esp_ieee802154_set_channel(APS_CHANNEL) == ESP_OK;
+  ok = ok && esp_ieee802154_get_panid() == pan &&
+       esp_ieee802154_get_promiscuous() == unfiltered &&
+       esp_ieee802154_get_channel() == APS_CHANNEL;
+  ok = ok && esp_ieee802154_receive() == ESP_OK;
+  if (!ok) {
+    esp_ieee802154_sleep(); rawRadioStarted = false; zigbeeUp = 0;
+    diagnosticsAppend("QS1 radio setup/restore failed; restart required");
+  }
+  xSemaphoreGive(rawTxMutex);
+  return ok;
+}
+
+bool apsSendQs1Pairing(uint16_t sourcePan, uint16_t destPan, uint16_t cluster,
+                       const uint8_t *data, size_t length, bool repeatOnOperating) {
+  uint8_t nwk = ++rawNwkSequence, aps = ++rawApsCounter;
+  for (uint8_t copy = 0; copy < (repeatOnOperating ? 2 : 1); ++copy) {
+    uint8_t frame[64];
+    size_t n = qs1PairingFrame(frame, sizeof(frame), sourcePan, copy ? sourcePan : destPan,
+                              cluster, data, length, ++rawMacSequence, nwk, aps, copy ? 13 : 15);
+    if (!n) return false;
+    uint32_t at = millis();
+    rawTxFailure = 0;
+    bool ok = radioTransmit(frame, n, true, "QS1 pairing");
+    int error = ok ? 0 : (rawTxFailure ? rawTxFailure : -1);
+    pairTraceTx(cluster, data, length, at, ok, error);
+    if (!ok) return false;
+    if (repeatOnOperating && !copy) delay(20);
+  }
+  return true;
+}
+
+// Read-only DC/BB requests, with the short NWK header seen in the older capture.
+bool apsSendQs1Read(uint16_t pan, uint16_t destination, const uint8_t ecu[6], uint8_t command, bool extended) {
+  if (!pairReceiveActive() || (!pairValidAddress(destination) && destination != 0xFFFF) || !ecu ||
+      (command != 0xDC && command != 0xBB)) return false;
+  bool broadcast=destination==0xFFFF;
+  uint8_t frame[64] = {}; size_t p = 0;
+  putLe16(frame,p,broadcast?0x8841:0x8861); frame[p++]=++rawMacSequence;
+  putLe16(frame,p,pan); putLe16(frame,p,destination); putLe16(frame,p,0);
+  putLe16(frame,p,extended?0x1008:broadcast?0x0008:0x0048); putLe16(frame,p,destination); putLe16(frame,p,0);
+  frame[p++]=15; frame[p++]=++rawNwkSequence;
+  if (extended) { memcpy(frame+p,rawExtendedAddress,8); p+=8; }
+  frame[p++]=broadcast?0x08:0; frame[p++]=0x14; putLe16(frame,p,0x0006);
+  putLe16(frame,p,0x0F05); frame[p++]=0x14; frame[p++]=++rawApsCounter;
+  memcpy(frame+p,ecu,6); p+=6;
+  const uint8_t body[]={0xFB,0xFB,6,command,0,0,0,0,0,0,uint8_t(6+command),0xFE,0xFE};
+  memcpy(frame+p,body,sizeof(body)); p+=sizeof(body);
+  return radioTransmit(frame,p,true,"QS1 diagnostic read");
 }
 
 bool sendZB(char command[]) {
@@ -798,16 +1167,259 @@ char *readZB(char out[]) {
   return out;
 }
 
+// An inverter without an ID was treated as unpaired and its replies were thrown
+// away. Its serial number in valid traffic on the ECU's own network is proof
+// enough, so fill in the ID (low byte first). Needs stateMutex.
+static void meshAdoptId(int which, uint16_t source) {
+  if (which < 0 || which >= inverterCount || strcmp(Inv_Prop[which].invID, "0000") ||
+      !pairValidAddress(source)) return;
+  char id[5];
+  snprintf(id, sizeof(id), "%02X%02X", source & 0xFF, source >> 8);
+  for (int i = 0; i < inverterCount; ++i) if (!strcasecmp(Inv_Prop[i].invID, id)) return;
+  strlcpy(Inv_Prop[which].invID, id, sizeof(Inv_Prop[which].invID));
+  const bool saved = writeStruct("/Inv_Prop" + String(which) + ".str", which);
+  if (!saved) strlcpy(Inv_Prop[which].invID, "0000", sizeof(Inv_Prop[which].invID));
+  diagnosticsAppend("mesh ID " + String(id) + (saved ? " saved" : " SAVE FAILED") + " inverter=" + String(which));
+}
+
+// Newest short address: seen on the air, else saved, else the inverter's ID.
+uint16_t meshAddress(int which) {
+  if (which < 0 || which >= inverterCount) return 0;
+  const uint16_t seen = meshCopy(which).address;
+  if (pairValidAddress(seen)) return seen;
+  uint16_t pan = 0, source = 0;
+  if (apsRadioLoadPeer(Inv_Prop[which].invSerial, &pan, &source))
+    return pan == zbOperationalPan && pairValidAddress(source) ? source : 0;
+  if (strlen(Inv_Prop[which].invID) != 4) return 0;
+  source = hexLe16(Inv_Prop[which].invID);
+  return pairValidAddress(source) ? source : 0;
+}
+
+static bool meshBroadcast(uint8_t radius, const uint8_t *payload, size_t length, const char *what) {
+  uint8_t frame[125];
+  if (!rawRadioSetPan(zbOperationalPan)) return false;
+  const size_t n = meshBroadcastFrame(frame, sizeof(frame), zbOperationalPan, 0xFFFC, radius,
+                                      ++rawMacSequence, ++rawNwkSequence, rawExtendedAddress, payload, length);
+  const bool ok = n && radioTransmit(frame, n, true, what);
+  if (!ok) ++meshSendFailed;
+  return ok;
+}
+
+// Neighbours only build routes through a coordinator that announces them.
+static void meshSendLinkStatus() {
+  struct { uint16_t address; uint8_t costs; } near[YC600_MAX_NUMBER_OF_INVERTERS];
+  uint8_t count = 0;
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&meshMux);
+  for (const MeshNode &n : meshNodes) {
+    if (!n.address || !n.heardAt || now - n.heardAt > 60000) continue;
+    const uint8_t outgoing = n.statusAt && now - n.statusAt <= 60000 ? n.costToUs : 0;
+    uint8_t at = count++;
+    for (; at && near[at - 1].address > n.address; --at) near[at] = near[at - 1];
+    near[at].address = n.address;
+    near[at].costs = meshCost(n.rssi) | (outgoing << 4);
+  }
+  portEXIT_CRITICAL(&meshMux);
+  uint8_t payload[2 + YC600_MAX_NUMBER_OF_INVERTERS * 3] = {0x08, uint8_t(count | 0x60)};
+  size_t p = 2;
+  for (uint8_t i = 0; i < count; ++i) { putLe16(payload, p, near[i].address); payload[p++] = near[i].costs; }
+  if (meshBroadcast(1, payload, p, "link status")) ++meshStatusSent;
+}
+
+// Asks the network for a route to one inverter. True when a reply came back.
+static bool meshDiscover(int which, uint16_t address) {
+  const uint16_t before = meshCopy(which).routeReplies;
+  portENTER_CRITICAL(&meshMux);
+  meshSetAddress(meshNodes[which], address);
+  ++meshNodes[which].discoveries;
+  portEXIT_CRITICAL(&meshMux);
+  const uint8_t payload[] = {0x01, 0x00, ++meshRequestId, uint8_t(address), uint8_t(address >> 8), 0x00};
+  if (!meshBroadcast(30, payload, sizeof(payload), "route request")) return false;
+  const uint8_t steps = (meshMode & MESH_LISTEN_FIRST) ? 15 : 40;
+  meshRadioPriority(true);
+  bool found = false;
+  for (uint8_t i = 0; i < steps && !found; ++i) {
+    delay(20);
+    found = meshCopy(which).routeReplies != before;
+  }
+  meshRadioPriority(false);
+  return found;
+}
+
+// Inverters stop answering when their route to the ECU breaks and wait for the
+// ECU to renew it, so renew before asking them, not only on a timer.
+void meshRenewSoon() { meshRouteLost = true; }
+
+// Coordinator housekeeping, called from the main loop with stateMutex held.
+// True when routes were just renewed: give the request time to spread.
+bool meshMaintenance() {
+  bool renewed = false;
+  // Never let the inverter radio lock the owner out: without Wi-Fi for 45 s the
+  // radio priorities go back to normal until the mode is set again.
+  static uint32_t wifiSeenAt = 0;
+  if (WiFi.status() == WL_CONNECTED || !wifiSeenAt) wifiSeenAt = millis() | 1;
+  else if ((meshMode & (MESH_RADIO_FIRST | MESH_LISTEN_FIRST)) && millis() - wifiSeenAt > 45000) {
+    meshMode = meshMode & ~(MESH_RADIO_FIRST | MESH_LISTEN_FIRST);
+    meshRadioPriority(false);
+    diagnosticsAppend("Wi-Fi lost for 45 s: inverter radio priority switched off");
+  }
+  if (!meshMode || !rawRadioStarted || zigbeeUp != 1 || pairReceiveActive() ||
+      !Polling || !pollingAllowedNow()) return false;
+  const uint32_t now = millis();
+  if ((meshMode & MESH_LINK_STATUS) && (!meshStatusSentAt || now - meshStatusSentAt >= 15000)) {
+    meshStatusSentAt = now | 1;
+    meshSendLinkStatus();
+  }
+  // Renew early when a relay reports a broken route, as a coordinator does.
+  if ((meshMode & MESH_CONCENTRATOR) && (!meshManySentAt || now - meshManySentAt >= (meshRouteLost ? 5000UL : 30000UL))) {
+    meshManySentAt = now | 1;
+    meshRouteLost = false;
+    const uint8_t payload[] = {0x01, 0x08, ++meshRequestId, 0xFC, 0xFF, 0x00};
+    if (meshBroadcast(30, payload, sizeof(payload), "many-to-one route request")) { ++meshManySent; renewed = true; }
+  }
+  if (!meshAdoptAt || now - meshAdoptAt >= 10000) {
+    meshAdoptAt = now | 1;
+    for (int i = 0; i < inverterCount; ++i)
+      if (!strcmp(Inv_Prop[i].invID, "0000")) meshAdoptId(i, meshCopy(i).address);
+  }
+  return renewed;
+}
+
+bool meshCanAsk(int which) {
+  return which >= 0 && which < inverterCount && (meshMode & MESH_UNICAST) &&
+         Inv_Prop[which].invType == 1 && !apsInverterUsesEncryption(which) && meshAddress(which);
+}
+
+// One read request (0xBB power, 0xDC firmware) to one inverter. Each attempt
+// takes a different path. True when the first hop confirmed the frame.
+bool meshSendRead(int which, uint8_t command, uint8_t attempt) {
+  const uint16_t address = meshAddress(which);
+  char text[13];
+  uint8_t ecu[6];
+  ECU_REVERSE().toCharArray(text, sizeof(text));
+  if (!address || !apsSerialToBcd(text, ecu)) return false;
+  MeshNode n = meshCopy(which);
+  bool relayed = attempt == 1 && (meshMode & MESH_SOURCE_ROUTE) && n.recordAt && n.relayCount;
+  uint16_t hop = n.nextHop ? n.nextHop : address;
+  if (attempt > 1) {
+    const bool heard = n.heardAt && millis() - n.heardAt < 120000;
+    if (attempt == 2 && heard && (hop != address || relayed)) hop = address;
+    else if (meshMode & MESH_DISCOVERY) {
+      meshDiscover(which, address);
+      n = meshCopy(which);
+      hop = n.nextHop ? n.nextHop : address;
+    } else if (attempt == 3) hop = address;
+  }
+  if (!rawRadioSetPan(zbOperationalPan)) return false;
+  uint8_t frame[80];
+  const size_t size = meshReadFrame(frame, sizeof(frame), zbOperationalPan, hop, address, n.relays,
+                                    relayed ? n.relayCount : 0, ++rawMacSequence, ++rawNwkSequence,
+                                    ++rawApsCounter, ecu, command);
+  apsExpectedWhich = which;
+  if (command == 0xBB) meshRadioPriority(true);  // readPollReplies() lowers it again
+  const bool ok = size && radioTransmit(frame, size, true, "inverter request");
+  portENTER_CRITICAL(&meshMux);
+  if (command == 0xBB) ++meshNodes[which].tries;
+  if (!ok) ++meshNodes[which].noAck;
+  portEXIT_CRITICAL(&meshMux);
+  return ok;
+}
+
+void meshPollResult(int which, bool answered) {
+  if (which < 0 || which >= YC600_MAX_NUMBER_OF_INVERTERS) return;
+  portENTER_CRITICAL(&meshMux);
+  ++meshNodes[which].asked;
+  if (answered) ++meshNodes[which].answered;
+  portEXIT_CRITICAL(&meshMux);
+}
+
+// Changes the mode at once and restarts the counters, so modes can be compared.
+bool meshSetMode(uint8_t mode) {
+  portENTER_CRITICAL(&meshMux);
+  for (MeshNode &n : meshNodes) n.asked = n.answered = n.tries = n.noAck = n.discoveries = n.routeReplies = 0;
+  meshStatusSent = meshManySent = meshSendFailed = meshFaults = 0;
+  portEXIT_CRITICAL(&meshMux);
+  meshMode = mode;
+  meshRadioPriority(false);
+  Preferences prefs;
+  if (!prefs.begin("meshcfg", false)) return false;
+  const bool saved = prefs.putUChar("mode", mode & ~MESH_RADIO_FIRST) == 1;  // an experiment, not kept over a restart
+  prefs.end();
+  return saved;
+}
+
+void meshLoadMode() {
+  Preferences prefs;
+  if (!prefs.begin("meshcfg", true)) return;  // never set: stay with broadcasts
+  meshMode = prefs.getUChar("mode", 0) & ~MESH_RADIO_FIRST;
+  prefs.end();
+}
+
+String meshReport() {
+  const uint32_t now = millis();
+  auto age = [&](uint32_t at) { return at ? int((now - at) / 1000) : -1; };
+  String out;
+  out.reserve(7000);
+  char line[240];
+  snprintf(line, sizeof(line), "mode=%u uptime=%lu status_sent=%u many_sent=%u send_failed=%u faults=%u last_fault=0x%02X addr=0x%04X from=0x%04X\n",
+           meshMode, (unsigned long)(now / 1000), meshStatusSent, meshManySent, meshSendFailed,
+           meshFaults, meshFaultCode, meshFaultAddress, meshFaultFrom);
+  out += line;
+  const esp_ieee802154_coex_config_t coex = esp_ieee802154_get_coex_config();
+  out.remove(out.length() - 1);
+  snprintf(line, sizeof(line), " wifi_channel=%d wifi_rssi=%d priority=%d/%d/%d raw_dropped=%lu\n", (int)WiFi.channel(),
+           (int)WiFi.RSSI(), (int)coex.idle, (int)coex.txrx, (int)coex.txrx_at, (unsigned long)rawRxDropped);
+  out += line;
+  out += pollingRoundReport();
+  for (int i = 0; i < inverterCount; ++i) {
+    const MeshNode n = meshCopy(i);
+    snprintf(line, sizeof(line),
+             "%02d id=%s addr=%04X hop=%04X route_s=%d heard_s=%d rssi=%d status_s=%d lists_ecu=%u cost=%u asked=%u answered=%u tries=%u noack=%u rreq=%u rrep=%u record_s=%d relays=",
+             i + 1, Inv_Prop[i].invID, n.address, n.nextHop, age(n.routeAt), age(n.heardAt), n.rssi,
+             age(n.statusAt), n.listsUs, n.costToUs, n.asked, n.answered, n.tries, n.noAck,
+             n.discoveries, n.routeReplies, age(n.recordAt));
+    out += line;
+    for (uint8_t r = 0; r < n.relayCount; ++r) { snprintf(line, sizeof(line), r ? ",%04X" : "%04X", n.relays[r]); out += line; }
+    out += " links=";
+    for (uint8_t l = 0; l < n.linkCount; ++l) {
+      snprintf(line, sizeof(line), l ? ",%04X:%u/%u" : "%04X:%u/%u", n.links[l].address, n.links[l].costs & 7, n.links[l].costs >> 4);
+      out += line;
+    }
+    out += '\n';
+  }
+  return out;
+}
+
+// Single-frame replies (QS1) never reach deliverAsdu(), which saves the radio
+// address of multi-fragment senders. Save it here, from validated telemetry
+// only, and write to flash only when the address is new or has changed.
+static void learnPollPeer(int which, uint16_t pan, uint16_t source) {
+  if (which < 0 || which >= inverterCount || !pan || pan == 0xFFFF ||
+      !pairValidAddress(source)) return;
+  const uint32_t heard = ((uint32_t)pan << 16) | source;
+  uint32_t peer = 0;
+  if (radioPreference(Inv_Prop[which].invSerial, &peer, false) && peer == heard) return;
+  peer = heard;
+  const bool saved = radioPreference(Inv_Prop[which].invSerial, &peer, true);
+  char line[112];
+  snprintf(line, sizeof(line), "radio peer %s inverter=%d serial=%s pan=0x%04X src=0x%04X",
+           saved ? "saved" : "SAVE FAILED", which, Inv_Prop[which].invSerial, pan, source);
+  diagnosticsAppend(String(line));
+}
+
 // Poll broadcasts can produce replies from every inverter on the PAN. Keep
 // all validated telemetry, independently of the strict control-command reader.
-uint16_t readPollReplies(uint16_t wanted, uint16_t accepted, uint32_t since) {
+// Returns as soon as every inverter in until has replied, or after windowMs.
+InverterMask readPollReplies(InverterMask wanted, InverterMask accepted, uint32_t since,
+                             InverterMask until, uint32_t windowMs) {
   if (!apsRxQueue) return accepted;
+  meshRadioPriority(true);
   const uint32_t started = millis();
-  while ((accepted & wanted) != wanted) {
+  while ((accepted & until) != until) {
     const uint32_t elapsed = millis() - started;
-    if (elapsed >= 3200) break;
+    if (elapsed >= windowMs) break;
     ApsRxFrame f = {};
-    if (xQueueReceive(apsRxQueue, &f, pdMS_TO_TICKS(3200 - elapsed)) != pdTRUE) break;
+    if (xQueueReceive(apsRxQueue, &f, pdMS_TO_TICKS(windowMs - elapsed)) != pdTRUE) break;
     if ((int32_t)(f.receivedAt - since) < 0) { pollDiagnosticsCount(PD_STALE); continue; }
     if (f.pan != rawCurrentPan || f.cluster != 0x0106 ||
         f.sourceEp != 0x14 || f.destEp != 0x14) { pollDiagnosticsCount(PD_UNEXPECTED); continue; }
@@ -823,10 +1435,15 @@ uint16_t readPollReplies(uint16_t wanted, uint16_t accepted, uint32_t since) {
           length >= 6 && !memcmp(serial, decoded, 6)) { which = i; break; }
     }
     pollDiagnosticsReply(which);
-    if (which < 0 || !(wanted & (1U << which))) { pollDiagnosticsCount(PD_UNEXPECTED); continue; }
-    qt2CaptureObserve(which, decoded, length, f.source, f.cluster, f.rssi, f.lqi);
-    if (accepted & (1U << which)) { pollDiagnosticsCount(PD_DUPLICATE); continue; }
+    if (which < 0) { pollDiagnosticsCount(PD_UNEXPECTED); continue; }
     const PollTelemetryCheck check = pollTelemetryCheck(decoded, length, Inv_Prop[which].invType);
+    if (check == POLL_VALID) {
+      learnPollPeer(which, f.pan, f.source);
+      if (f.pan == zbOperationalPan) meshAdoptId(which, f.source);
+    }
+    if (!(wanted & inverterBit(which))) { pollDiagnosticsCount(PD_UNEXPECTED); continue; }
+    qt2CaptureObserve(which, decoded, length, f.source, f.cluster, f.rssi, f.lqi);
+    if (accepted & inverterBit(which)) { pollDiagnosticsCount(PD_DUPLICATE); continue; }
     if (check != POLL_VALID) {
       const PollDiagCounter reason = check == POLL_BAD_LENGTH ? PD_BAD_LENGTH :
         check == POLL_BAD_KIND ? PD_BAD_KIND : check == POLL_BAD_CHECKSUM ? PD_BAD_CHECKSUM : PD_BAD_VALUE;
@@ -842,9 +1459,10 @@ uint16_t readPollReplies(uint16_t wanted, uint16_t accepted, uint32_t since) {
     Inv_Data[which].radioLqi = f.lqi;
     Inv_Data[which].radioMetricsValid = true;
     pollDiagnosticsAccepted(which);
-    accepted |= 1U << which;
+    accepted |= inverterBit(which);
     pollPublishTelemetry(which);
   }
+  meshRadioPriority(false);
   return accepted;
 }
 

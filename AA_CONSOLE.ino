@@ -15,32 +15,39 @@ void handleWebSocketMessage(void *arg, uint8_t *data, size_t len) {
     submit(Job::RebootInverter, consoleSlot(cmd + 16));
   } else if (!strncasecmp(cmd, "POLL=", 5)) {
     int slot = consoleSlot(cmd + 5);
-    if (slot == 9) submit(Job::PollAll);
+    if (slot == INVERTER_POLL_ALL) submit(Job::PollAll);
     else submit(Job::Poll, slot);
   } else if (!strncasecmp(cmd, "QUERY=", 6)) {
     int slot = consoleSlot(cmd + 6);
     if (!inverterSupportsThrottle(slot)) consoleQueueText("Invalid inverter or unsupported limit readback");
     else submit(Job::Query, slot);
   } else if (!strncasecmp(cmd, "THROTTLE=", 9)) {
-    int slot = cmd[9] - '0';
-    int watts = cmd[10] == '-' ? atoi(cmd + 11) : 0;
+    const char *dash = nullptr;
+    int slot = parseInverterNumber(cmd + 9, &dash);
+    int watts = *dash == '-' ? atoi(dash + 1) : 0;
     if (!inverterSupportsThrottle(slot) || watts < 20 || watts > 500)
       consoleQueueText("Invalid or unsupported throttle request");
     else submit(Job::Limit, slot, watts);
   } else if (!strncasecmp(cmd, "EDIT=", 5)) {
     RosterEdit edit;
     if (!edit.acquired) return consoleQueueText("ECU busy");
-    int slot = cmd[5] - '0';
-    if (slot < 0 || slot >= inverterCount || cmd[6] != '-' ||
-        strspn(cmd + 7, "0123456789abcdefABCDEF") != 4)
+    const char *dash = nullptr;
+    int slot = parseInverterNumber(cmd + 5, &dash);
+    if (slot < 0 || slot >= inverterCount || *dash != '-' ||
+        strspn(dash + 1, "0123456789abcdefABCDEF") != 4)
       return consoleQueueText("Expected EDIT=0-AABB");
     String path = "/Inv_Prop" + String(slot) + ".str";
     inverters saved = Inv_Prop[slot];
-    memcpy(Inv_Prop[slot].invID, cmd + 7, 4);
+    memcpy(Inv_Prop[slot].invID, dash + 1, 4);
     if (!writeStruct(path, slot)) {
       Inv_Prop[slot] = saved;
       consoleQueueText("Inverter save failed");
     }
+  } else if (!strncasecmp(cmd, "NETMODE=", 8)) {
+    char *end = nullptr;
+    const long mode = strtol(cmd + 8, &end, 10);
+    if (end == cmd + 8 || mode < 0 || mode > 255) consoleQueueText("Expected NETMODE=0 to 255");
+    else consoleQueueText(meshSetMode(mode) ? "Network mode " + String(mode) + " saved" : String("Network mode not saved"));
   } else if (!strncasecmp(cmd, "HEALTH", 6)) submit(Job::Health);
   else if (!strncasecmp(cmd, "TESTMQTT", 8)) submit(Job::TestBroker);
   else if (!strncasecmp(cmd, "CLEAR", 5)) consoleQueueText("clearWindow");

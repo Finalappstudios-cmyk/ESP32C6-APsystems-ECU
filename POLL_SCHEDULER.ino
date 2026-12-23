@@ -7,7 +7,11 @@
  * Modbus/TCP runs in its own task and always reads the last complete snapshot.
  */
 
+#include "QS1_MESH.h"
+
+static bool pollPassOpened = false;
 static bool pollRoundActive = false;
+static bool pollRestDone = false;
 static bool pollRoundManual = false;
 static bool pollRoundRequested = false;
 static uint8_t pollNextInverter = 0;
@@ -96,6 +100,9 @@ static void pollSchedulerStartRound(bool manual) {
   pollRoundManual = manual;
   pollRoundRequested = false;
   pollNextInverter = 0;
+  pollRestDone = false;
+  pollPassOpened = false;
+  meshRenewSoon();
   pollNextSendMs = millis();
   pollLastRoundStartedMs = millis();
   graphPollRoundBegin();
@@ -104,6 +111,7 @@ static void pollSchedulerStartRound(bool manual) {
 }
 
 void pollSchedulerLoop() {
+  if (!operations.busy() && meshMaintenance()) pollNextSendMs = millis() + 600UL;
   uint32_t nowMs = millis();
 
   if (!pollRoundActive) {
@@ -123,9 +131,24 @@ void pollSchedulerLoop() {
 
   if (operations.busy() || actionFlag != 0 || (int32_t)(nowMs - pollNextSendMs) < 0) return;
 
+  if ((meshMode & MESH_UNICAST) && !pollPassOpened) {
+    pollPassOpened = true;
+    pollingAskRest(false);
+    pollNextSendMs = millis() + 400UL;
+    return;
+  }
+
   while (pollNextInverter < YC600_MAX_NUMBER_OF_INVERTERS &&
-         strcmp(Inv_Prop[pollNextInverter].invID, "0000") == 0) {
+         (strcmp(Inv_Prop[pollNextInverter].invID, "0000") == 0 ||
+          ((meshMode & MESH_UNICAST) && pollingRoundHas(pollNextInverter)))) {
     ++pollNextInverter;
+  }
+
+  if (pollNextInverter >= YC600_MAX_NUMBER_OF_INVERTERS && !pollRestDone) {
+    if (pollingNextPass()) { pollNextInverter = 0; pollPassOpened = false; meshRenewSoon(); return; }
+    pollRestDone = true;
+    pollingAskRest(true);
+    return;
   }
 
   if (pollNextInverter >= YC600_MAX_NUMBER_OF_INVERTERS) {
@@ -143,8 +166,10 @@ void pollSchedulerLoop() {
   snprintf(activity, sizeof(activity), "poll-inverter-%u", which);
   flightRecorderActivity(activity);
   pollingForRound(which); // Collect all valid responders; skip ones already received.
-  if (polled[which]) {
+  if (pollingRoundHas(which)) {
     inverterInfoMaybeQuery(which);
   }
-  pollNextSendMs = millis() + 250UL;
+  // Listening ahead of Wi-Fi comes in short bursts: without a gap after each one
+  // Wi-Fi misses its beacons and drops out.
+  pollNextSendMs = millis() + (!(meshMode & MESH_UNICAST) ? 250UL : (meshMode & MESH_LISTEN_FIRST) ? 400UL : 60UL);
 }

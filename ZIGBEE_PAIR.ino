@@ -37,6 +37,8 @@ void pairOnActionflag() {
 
 bool pairing(int which) {
   if (which < 0 || which >= inverterCount) return false;
+  // QS1: route-aware handshake that answers the inverter's route requests (issue 39).
+  if (Inv_Prop[which].invType == 1) return pairQs1Routed(which);
   // The verified fallback uses DS3 BB telemetry. Other models keep their existing path.
   if (Inv_Prop[which].invType == 2 &&
       (apsSerialDefaultsToEncrypted(Inv_Prop[which].invSerial) || apsInverterUsesEncryption(which)))

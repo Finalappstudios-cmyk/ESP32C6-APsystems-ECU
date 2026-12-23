@@ -18,6 +18,8 @@ def function(name, signature):
     return source[start:end]
 
 code = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -35,7 +37,7 @@ code = r'''
 #include "QT2_PROTOCOL.h"
 using std::min;
 #define F(x) x
-constexpr int YC600_MAX_NUMBER_OF_INVERTERS=9, CC2530_MAX_SERIAL_BUFFER_SIZE=1024;
+constexpr int CC2530_MAX_SERIAL_BUFFER_SIZE=1024;
 struct String: std::string {
  using std::string::string;
  String(std::string s):std::string(s){}

@@ -13,6 +13,8 @@ def function(path, signature):
         end += 1
     return text[start:end]
 harness = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>

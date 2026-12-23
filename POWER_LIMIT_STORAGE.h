@@ -1,5 +1,6 @@
 #pragma once
 #include <Preferences.h>
+#include "INVERTER_LIMIT.h"
 #include <cstdio>
 #include <cstdint>
 
@@ -8,7 +9,7 @@
 static constexpr const char *POWER_LIMIT_NAMESPACE = "my_data";
 
 inline bool savePowerLimit(int inverter, int value) {
-  if (inverter < 0 || inverter >= 9) return false;
+  if (inverter < 0 || inverter >= YC600_MAX_NUMBER_OF_INVERTERS) return false;
   char key[16];
   snprintf(key, sizeof(key), "maxPwr%d", inverter);
   Preferences limits;

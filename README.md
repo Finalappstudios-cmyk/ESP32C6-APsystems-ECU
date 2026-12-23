@@ -1,9 +1,39 @@
 # ESP32-C6 APsystems ECU
 
 This project turns an ESP32-C6 board into a local controller (ECU) for up to
-nine APsystems YC600, QS1, DS3 or QT2 solar microinverters. It reads production over
+22 APsystems YC600, QS1, DS3 or QT2 solar microinverters (this branch; upstream
+supports nine). It reads production over
 the board's built-in radio and shows it in a web page. No separate Zigbee module
 or cloud account is needed.
+
+## About this branch (`qs1-mesh-22`)
+
+This is a modified copy of
+[leaberry/ESP32C6-APsystems-ECU](https://github.com/leaberry/ESP32C6-APsystems-ECU),
+shared for [issue 39](https://github.com/leaberry/ESP32C6-APsystems-ECU/issues/39#issuecomment-7969405151),
+where the full report is. It is based on v1.5.0 and is not merged with v1.5.1.
+
+It has only been tested on one system: 22 QS1 inverters and an 8 MB ESP32-C6.
+It has not been tested with YC600, DS3 or QT2 inverters.
+
+| What is different | Where |
+|---|---|
+| Link status, many-to-one routes and polls to one inverter at a time | `QS1_MESH.h`, `ZIGBEE_A_TRANSPORT.ino` |
+| Up to five passes per polling round | `ZIGBEE_POLLING.ino`, `POLL_SCHEDULER.ino` |
+| Answers to QS1 route requests, and QS1 pairing that uses them (ported from the upstream branch `codex/issue39-qs1-pairing`) | `QS1_ROUTING.h`, `QS1_ROUTING.ino`, `QS1_PAIRING.h` |
+| Up to 22 inverters instead of nine | `INVERTER_LIMIT.h` |
+| MQTT login fix for the client that Home Assistant does not use | `MQTT.ino` |
+
+Before you try it:
+
+- **The mesh functions are off until you turn them on.** Send `NETMODE=191` in the
+  web console for the combination used here. The setting is kept over a restart.
+  `QS1_MESH.h` lists what each bit does, and `/diagnostics/mesh` shows the results.
+- **Leave them on once they work.** When the many-to-one requests stopped here, every
+  inverter went silent until they were turned on again.
+- The ECU uses the radio address of an original ECU (`FFFF` plus the reversed ECU ID)
+  and transmits at the chip's maximum power.
+- The JavaScript tests pass. The host C++ tests in `tools/` have not been run.
 
 Use an **8 MB ESP32-C6** board if possible. It supports updates over Wi-Fi (OTA).
 A **4 MB ESP32-C6** also works, but updates require USB. Check the board's flash

@@ -18,7 +18,7 @@ bool ecuIdentityHasPairing() {
   nvs_release_iterator(entries);
   // Any learned peer, including an orphan, or a storage error blocks rotation.
   if (result != ESP_ERR_NVS_NOT_FOUND) return true;
-  for (int i = 0; i < 9; ++i) {
+  for (int i = 0; i < YC600_MAX_NUMBER_OF_INVERTERS; ++i) {
     char path[40];
     for (const char *suffix : {"", ".pair", ".pair-old"}) {
       snprintf(path, sizeof(path), "/Inv_Prop%d.str%s", i, suffix);

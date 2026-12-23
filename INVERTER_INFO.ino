@@ -58,7 +58,8 @@ bool queryInverterInfo(uint8_t which) {
            "2401%s1414060001000F13%sFBFB06DC000000000000E2FEFE",
            Inv_Prop[which].invID, ecuReverse);
   empty_serial2();
-  sendZB(command);
+  if (meshCanAsk(which)) meshSendRead(which, 0xDC, 1);
+  else sendZB(command);
   readZB(received);
   if (!readCounter) return false;
 

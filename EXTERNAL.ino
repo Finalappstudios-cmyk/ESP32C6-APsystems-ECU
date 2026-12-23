@@ -67,7 +67,7 @@ if ( intern ) {    //DebugPrintln("the request comes from inside the network");
       int inv = serverUrl.substring(String("/api/poll/").length()).toInt();
       //DebugPrintln("inv= " + String(inv));
       String teZenden = "polling inverternr " + String(inv);
-      if(inv > inverterCount-1 || zigbeeUp != 1) {
+      if(inv < 0 || inv > inverterCount-1 || zigbeeUp != 1) {
           String teZenden="ERROR " + serverUrl + " zigbee down or inverter not exists !";
           request->send ( 200, "text/plain", teZenden ); 
           return;

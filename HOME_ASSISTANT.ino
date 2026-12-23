@@ -23,10 +23,10 @@ static uint32_t haNextConnect=0,haNextWork=0,haNextState=0;
 static bool haDiscoveryPending=true;
 static int haDiscoveryCursor=-1,haStateCursor=-1,haControl=-1;
 static int haControlValue=0;
-static uint32_t sampleAt[9]={};
-static bool hasSample[9]={};
-static char sampleSerial[9][13]={};
-static String haControlStatus[9];
+static uint32_t sampleAt[YC600_MAX_NUMBER_OF_INVERTERS]={};
+static bool hasSample[YC600_MAX_NUMBER_OF_INVERTERS]={};
+static char sampleSerial[YC600_MAX_NUMBER_OF_INVERTERS][13]={};
+static String haControlStatus[YC600_MAX_NUMBER_OF_INVERTERS];
 static char haControlSerial[13]={};
 static JsonDocument haRegistry;
 static bool haInventoryBootstrap=false,haInventoryCorrupt=false,haDisabledDone=false;
@@ -73,7 +73,7 @@ bool sampleFresh(int which) {
   return hasSample[which] && !strcmp(sampleSerial[which], Inv_Prop[which].invSerial);
 }
 void sampleReceived(int which) {
-  if(which<0||which>=9)return;
+  if(which<0||which>=YC600_MAX_NUMBER_OF_INVERTERS)return;
   sampleAt[which]=millis();hasSample[which]=true;
   strlcpy(sampleSerial[which],Inv_Prop[which].invSerial,13);
 }

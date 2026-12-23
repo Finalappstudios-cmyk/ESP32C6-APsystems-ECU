@@ -16,6 +16,8 @@ def function(signature):
     return source[start:end] + '\n'
 
 code = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -30,7 +32,6 @@ using String=std::string;
 void pollDiagnosticsCount(PollDiagCounter,uint32_t){}
 void pollDiagnosticsRaw(uint16_t,uint16_t){}
 constexpr int pdTRUE=1;
-constexpr uint8_t YC600_MAX_NUMBER_OF_INVERTERS=9;
 bool probeMode=false,acceptProbeAsdu=true;int probeAsdus=0,peerWrites=0,acks=0;
 bool pairTransportAcceptFrame(const uint8_t* b,size_t n,uint32_t){return probeMode&&n>18&&b[14]==1;}
 bool pairTransportAsdu(uint16_t,uint16_t,uint16_t,const uint8_t*,size_t,uint32_t){if(probeMode&&acceptProbeAsdu){++probeAsdus;return true;}return false;}

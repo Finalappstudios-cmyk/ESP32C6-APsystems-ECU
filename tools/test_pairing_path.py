@@ -25,6 +25,8 @@ def function(filename, signature):
 
 fixture = json.loads((ROOT / "tools/fixtures/issue8-pairing.json").read_text())
 harness = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>

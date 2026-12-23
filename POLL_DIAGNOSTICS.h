@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "INVERTER_LIMIT.h"
 
 // Counters are attempt-window deltas, not exclusively target-inverter traffic.
 enum PollDiagCounter : uint8_t {
@@ -19,7 +20,8 @@ struct PollDiagRecord {
   int64_t localEpoch;
   char firmware[40], serialTail[5];
   uint8_t inverter, attempt, txOk, result;
-  uint16_t pan, source, replyMask, wantedMask, acceptedMask, roundMask;
+  uint16_t pan, source;
+  InverterMask replyMask, wantedMask, acceptedMask, roundMask; // one bit per slot
   uint32_t counters[PD_COUNT];
   uint32_t checksum;
 };
@@ -32,7 +34,7 @@ inline uint32_t pollDiagChecksum(const PollDiagRecord &r) {
   return hash;
 }
 inline bool pollDiagValid(const PollDiagRecord &r) {
-  return r.magic == 0x50443131 && r.version == 2 && r.size == sizeof(r) &&
+  return r.magic == 0x50443131 && r.version == 3 && r.size == sizeof(r) &&
          r.checksum == pollDiagChecksum(r);
 }
 
@@ -44,7 +46,7 @@ void pollDiagnosticsCount(PollDiagCounter counter, uint32_t count = 1);
 void pollDiagnosticsRawDrop();
 void pollDiagnosticsRaw(uint16_t pan, uint16_t source);
 void pollDiagnosticsReply(int which);
-void pollDiagnosticsStart(int which, uint8_t attempt, uint16_t wantedMask = 0);
-void pollDiagnosticsFinish(bool txOk, int result, uint16_t roundMask = 0);
+void pollDiagnosticsStart(int which, uint8_t attempt, InverterMask wantedMask = 0);
+void pollDiagnosticsFinish(bool txOk, int result, InverterMask roundMask = 0);
 void pollDiagnosticsFlush();
 String pollDiagnosticsReport(size_t limit);

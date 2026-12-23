@@ -4,6 +4,8 @@ import os, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 include=os.environ.get('ARDUINOJSON_INCLUDE',str(Path.home()/'Arduino/libraries/ArduinoJson/src'))
 harness=r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <ArduinoJson.h>
 #include <cassert>
 #include <string>
@@ -101,7 +103,6 @@ def function(file, signature):
     while depth:
         depth+=(source[end]=='{')-(source[end]=='}');end+=1
     return source[start:end]
-harness+='constexpr int YC600_MAX_NUMBER_OF_INVERTERS=9;\n'
 harness+=function('SETPOWER.ino','bool inverterSupportsThrottle(')
 harness+=function('handledata.ino','static uint8_t inverterPhysicalPanelCount(')
 harness+='void MQTT_Receive_Callback' +(root/'MQTT.ino').read_text(encoding='utf-8').split('void MQTT_Receive_Callback',1)[1]
@@ -196,7 +197,7 @@ int main(){
  auto legacy=[](std::string body,unsigned int length){std::vector<byte> bytes(body.begin(),body.end());MQTT_Receive_Callback((char*)"ecu/in",bytes.data(),length);};
  for(int slot:{0,1,8})for(int watts:{20,100,500,700}){
   inverterCount=9;actionFlag=0;std::string b="{\"throttle\":"+std::to_string(slot)+",\"val\":"+std::to_string(watts)+"}";
-  legacy(b,b.size());assert(actionFlag==240+slot&&desiredThrottle[slot]==watts);
+  legacy(b,b.size());assert(actionFlag==INVERTER_THROTTLE_FLAG_BASE+slot&&desiredThrottle[slot]==watts);
  }
  inverterCount=1;
  for(const char *b:{"{\"throttle\":1,\"val\":100}","{\"throttle\":-1,\"val\":100}",
@@ -207,7 +208,7 @@ int main(){
  // The payload may be followed by unrelated bytes, and must not be read past length.
  std::string packet="{\"throttle\":0,\"val\":100}";
  actionFlag=0;legacy(packet,packet.size()-1);assert(actionFlag==0);
- legacy(packet+"garbage",packet.size());assert(actionFlag==240&&desiredThrottle[0]==100);
+ legacy(packet+"garbage",packet.size());assert(actionFlag==INVERTER_THROTTLE_FLAG_BASE&&desiredThrottle[0]==100);
  actionFlag=0;
  assert(haOwnDiscoveryTopic(haDiscoveryTopic(-1))&&!haOwnDiscoveryTopic("homeassistant/device/some_other_ecu/config"));
  // Inventory checkpoint must be acknowledged before emitting a new discovery topic.

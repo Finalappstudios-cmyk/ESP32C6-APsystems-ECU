@@ -11,6 +11,8 @@ def function(file,signature):
         depth+=(s[end]=='{')-(s[end]=='}'); end+=1
     return s[start:end]+'\n'
 code=r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>

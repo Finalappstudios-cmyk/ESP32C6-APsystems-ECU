@@ -1,7 +1,8 @@
 /*
  * Read-only SunSpec Modbus/TCP server.
  *
- * Unit 1 is the aggregate installation. Units 2..10 expose inverter 0..8.
+ * Unit 1 is the aggregate installation. Units 2..N+1 expose inverter 0..N-1
+ * (N = configured inverters, up to YC600_MAX_NUMBER_OF_INVERTERS = 22).
  * FC03 and FC04 are supported. The register chain is SunS, Common Model 1,
  * Inverter Model 101 or 103, and the standard end marker.
  */
@@ -196,15 +197,16 @@ static void ssException(uint8_t slot, const uint8_t *req, uint8_t code) {
 // loop() builds from stable telemetry. Only the bank copy runs under the
 // reader lock, so socket I/O never holds up a poll or a roster edit.
 static std::mutex ssMutex;
-static uint16_t ssBanks[10][SUNSPEC_REG_COUNT];
-static bool ssPresent[10];
+static constexpr uint8_t SS_UNIT_COUNT = YC600_MAX_NUMBER_OF_INVERTERS + 1; // unit 1 aggregate + one per inverter slot
+static uint16_t ssBanks[SS_UNIT_COUNT][SUNSPEC_REG_COUNT];
+static bool ssPresent[SS_UNIT_COUNT];
 
 void ssPublishSnapshot(bool force) {
   static uint32_t last = 0;
   const uint32_t now = millis();
   if (!force && (!sunspecEnabled || (uint32_t)(now - last) < 250)) return;
   last = now;
-  for (uint8_t unit = 1; unit <= 10; ++unit) {
+  for (uint8_t unit = 1; unit <= SS_UNIT_COUNT; ++unit) {
     uint16_t bank[SUNSPEC_REG_COUNT];
     bool present = ssBuildBank(unit, bank);
     std::lock_guard<std::mutex> lock(ssMutex);
@@ -215,7 +217,7 @@ void ssPublishSnapshot(bool force) {
 
 static bool ssReadSnapshot(uint8_t unit, uint16_t *bank) {
   std::lock_guard<std::mutex> lock(ssMutex);
-  if (unit < 1 || unit > 10 || !ssPresent[unit-1]) return false;
+  if (unit < 1 || unit > SS_UNIT_COUNT || !ssPresent[unit-1]) return false;
   memcpy(bank, ssBanks[unit-1], sizeof(ssBanks[0]));
   return true;
 }
@@ -302,7 +304,7 @@ static void sunspecTask(void *) {
     if (sunspecEnabled && !sunspecListenerActive) {
       sunspecTcpServer.begin();
       sunspecListenerActive = true;
-      Serial.println(F("SunSpec Modbus/TCP listening on port 502 (unit 1 aggregate, 2-10 inverters)"));
+      Serial.println(F("SunSpec Modbus/TCP listening on port 502 (unit 1 aggregate, 2+ inverters)"));
     } else if (!sunspecEnabled && sunspecListenerActive) {
       for (uint8_t slot = 0; slot < SUNSPEC_MAX_CLIENTS; ++slot) {
         if (sunspecClients[slot]) sunspecClients[slot].stop();

@@ -28,7 +28,7 @@ void handle_Serial () {
           if (strncasecmp(InputBuffer_Serial+3,"HELP",4) == 0) {
               scroll(4);
               Serial.println(F("*** AVAILABLE COMMANDS ***"));
-              Serial.println(F("10;POLL=x; (poll inverter nr x (9=all))")); 
+              Serial.println(F("10;POLL=x; (poll inverter nr x (99=all))")); 
               Serial.println(F("10;QUERY=x; (read the limit on YC600, QS1 or DS3)"));
               Serial.println(F("10;ZBT=; (send zigbee message, e.g. 10;zbt=2101 (ping))"));
               Serial.println(F("10;SENDRAW=; (send raw zbmessage, no FE checksum etc)"));
@@ -71,14 +71,15 @@ void handle_Serial () {
            if (strncasecmp(InputBuffer_Serial+3,"EDIT=",5) == 0) {
              RosterEdit edit;
              if (!edit.acquired) { Serial.println("ECU busy"); return; }
-             int kz = String(InputBuffer_Serial[8]).toInt();
-            Serial.print(F("received EDIT=")); Serial.println(String(kz) ); 
-              if ( kz > inverterCount-1 ) {
+             const char *dash = nullptr;
+             int kz = parseInverterNumber(InputBuffer_Serial + 8, &dash);
+            Serial.print(F("received EDIT=")); Serial.println(String(kz) );
+              if ( kz < 0 || kz > inverterCount-1 || *dash != '-' || strlen(dash + 1) < 4 ) {
               Serial.println(F("\n\nerror, no such inverter"));
-              return;  
+              return;
               }
               char invid[5] = {};
-              for(int i=10;  i<14; i++) { invid[i-10] = InputBuffer_Serial[i]; }
+              strncpy(invid, dash + 1, 4);
               Serial.print(F("\n\nedit inverter ")); Serial.println(String(kz));
               Serial.print(F("id = ")); Serial.println(String(invid));
               strncpy(Inv_Prop[kz].invID, invid, 4);
@@ -92,7 +93,7 @@ void handle_Serial () {
           
           if (!strncasecmp(InputBuffer_Serial+3,"POLL=",5)) {
             int slot = consoleSlot(InputBuffer_Serial+8);
-            if (!(slot == 9 ? operations.submit(Job::PollAll) : operations.submit(Job::Poll,slot)))
+            if (!(slot == INVERTER_POLL_ALL ? operations.submit(Job::PollAll) : operations.submit(Job::Poll,slot)))
               Serial.println("ECU busy or invalid inverter");
             return;
           } else

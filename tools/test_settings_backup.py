@@ -13,6 +13,8 @@ def function(s, signature):
     return s[start:end]+'\n'
 
 harness=r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
+#include "INVERTER_LIMIT.h"
 #include <ArduinoJson.h>
 #include <cassert>
 #include <map>
@@ -318,13 +320,13 @@ int main(){
  files["/Inv_Prop0.str"]=completeFile;
 
  // Run the same queued action used by the Web UI and legacy MQTT.
- desiredThrottle[0]=100;actionFlag=240;runLimitAction();
+ desiredThrottle[0]=100;actionFlag=INVERTER_THROTTLE_FLAG_BASE;runLimitAction();
  assert(actionFlag==0&&lastLimitLog=="throttle inv 0 success");
  loadBootLimits();assert(desiredThrottle[0]==100);
- mutations=0;failAt=1;desiredThrottle[0]=200;actionFlag=240;runLimitAction();failAt=0;
+ mutations=0;failAt=1;desiredThrottle[0]=200;actionFlag=INVERTER_THROTTLE_FLAG_BASE;runLimitAction();failAt=0;
  assert(lastLimitLog=="limit save failed"&&desiredThrottle[0]==200);
  loadBootLimits();assert(desiredThrottle[0]==100);
- commandSucceeds=false;desiredThrottle[0]=200;actionFlag=240;runLimitAction();commandSucceeds=true;
+ commandSucceeds=false;desiredThrottle[0]=200;actionFlag=INVERTER_THROTTLE_FLAG_BASE;runLimitAction();commandSucceeds=true;
  assert(lastLimitLog=="throttle inv 0 failed");loadBootLimits();assert(desiredThrottle[0]==-1);
  // Live save, startup and backup/restore agree; obsolete slot keys stay untouched.
  nvs["my-data"]["maxPwr0"]="20";

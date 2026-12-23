@@ -79,7 +79,13 @@ int main(){
  for(const char *url:{"", "/details?inv=0", "/MENU", "/api/data", "/back", "/reboot", "/setup", "/inverter/throttle", "/inverter/select", "/inverter-details", "/inverter-details?inv=2", "/inverter-details?inv=-1", "/inverter-details?inv=0&x=1", "//example.com", "http://example.com/", "/';alert(1)//"})
   assert(std::string(webReturnDestination(url,2))=="/");
  assert(std::string(webReturnDestination(nullptr,2))=="/");
- assert(std::string(webReturnDestination("/inverter/select?welke=99",9))=="/");
+ assert(std::string(webReturnDestination("/inverter/select?welke=99",9))=="/inverter/select?welke=99");
+ assert(std::string(webReturnDestination("/inverter/select?welke=99",YC600_MAX_NUMBER_OF_INVERTERS))=="/");
+ assert(std::string(webReturnDestination("/inverter-details?inv=21",22))=="/inverter-details?inv=21");
+ assert(std::string(webReturnDestination("/inverter-details?inv=12",13))=="/inverter-details?inv=12");
+ assert(std::string(webReturnDestination("/inverter-details?inv=12",12))=="/");
+ assert(std::string(webReturnDestination("/inverter-details?inv=05",22))=="/");
+ assert(std::string(webReturnDestination("/inverter-details?inv=100",22))=="/");
  assert(std::string(webReturnDestination("/inverter-details?inv=0",0))=="/");
  assert(std::string(webReturnDestination("/inverter-details?inv=8",9))=="/inverter-details?inv=8");
 }

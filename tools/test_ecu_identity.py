@@ -12,6 +12,7 @@ include = Path(os.environ.get('ARDUINOJSON_INCLUDE',
                              Path.home() / 'Arduino/libraries/ArduinoJson/src'))
 source = (root / 'ECU_IDENTITY.ino').read_text().replace('#include <nvs.h>', '')
 harness = r'''
+#define YC600_MAX_NUMBER_OF_INVERTERS 9
 #include <ArduinoJson.h>
 #include <cassert>
 #include <cstring>

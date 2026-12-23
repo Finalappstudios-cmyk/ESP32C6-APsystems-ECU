@@ -1,6 +1,9 @@
 bool mqttConnect() {
   if (MQTT_Client.connected()) return true;
-  if (!MQTT_Client.connect(getChipId(false).c_str(), Mqtt_Username, Mqtt_Password)) {
+  espClient.handshaking = true;
+  const bool loggedIn = MQTT_Client.connect(getChipId(false).c_str(), Mqtt_Username, Mqtt_Password);
+  espClient.handshaking = false;
+  if (!loggedIn) {
     Update_Log(3, "failed");
     consoleOut(F("mqtt connection failed"));
     return false;

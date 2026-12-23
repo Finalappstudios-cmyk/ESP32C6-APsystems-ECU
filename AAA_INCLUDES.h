@@ -1,3 +1,4 @@
+#include "INVERTER_LIMIT.h"
 #include "POWER_LIMIT_STORAGE.h"
 #include "DEVICE_SETTINGS.h"
 #include "PAIRING_PROTOCOL.h"
@@ -31,7 +32,7 @@
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 #include "PSACrypto.h"
-#define VERSION  "ESP32C6-ECU_v1_5_0"
+#define VERSION  "ESP32C6-ECU_v1_5_0-22inv-mesh5"
 
 #include <TimeLib.h>
 #include <time.h>
@@ -149,7 +150,7 @@ int testCounter = 0;
 // ***************************************************************************
 // ZIGBEE_globals
 #define CC2530_MAX_SERIAL_BUFFER_SIZE 512
-#define YC600_MAX_NUMBER_OF_INVERTERS 9  // 0 1 2 3 4 5 6 7 8
+// YC600_MAX_NUMBER_OF_INVERTERS (22) is defined in INVERTER_LIMIT.h
 char inMessage[CC2530_MAX_SERIAL_BUFFER_SIZE] = {0};
 int readCounter = 0;
 char fleetName[49] = "APsystems Fleet";
@@ -180,7 +181,7 @@ typedef struct{
 } inverters;
 static_assert(sizeof(inverters) == 52 && offsetof(inverters, transportMode) == 49 &&
               offsetof(inverters, transportTag) == 50, "Preserve inverter file layout");
-inverters Inv_Prop[9]; 
+inverters Inv_Prop[YC600_MAX_NUMBER_OF_INVERTERS];
 time_t inverterLastPollSuccess[YC600_MAX_NUMBER_OF_INVERTERS] = {};
 
 typedef struct{ 
@@ -201,10 +202,10 @@ bool radioMetricsValid = false;
 char firmwareVersion[20] = "unknown";
 uint8_t modelCode = 0;
 } inverterdata;
-inverterdata Inv_Data[9];
+inverterdata Inv_Data[YC600_MAX_NUMBER_OF_INVERTERS];
   
- int desiredThrottle[10] = {0,0,0,0,0,0,0,0,0,0};
- bool polled[9]={false,false,false,false,false,false,false,false,false};
+ int desiredThrottle[YC600_MAX_NUMBER_OF_INVERTERS + 1] = {};
+ bool polled[YC600_MAX_NUMBER_OF_INVERTERS] = {};
  uint8_t zigbeeUp = 11; // initial allways initializing, this changes to 1 = up or 0 not up after initial healthcheck
  int pollOffset = 0;
  int inverterKeuze=0;
@@ -275,7 +276,19 @@ logEvent Log_Events[Log_MaxEvents];
 bool Log_MaxReached = false;
 byte logNr = 0;
 
-WiFiClient espClient ;
+// PubSubClient 2.8 spins on available() while it waits for the broker's login
+// answer. On the single-core C6 that kept the answer itself from coming in, so
+// give the network a turn (upstream fixed its Home Assistant client the same way).
+class MqttNetwork : public WiFiClient {
+public:
+  bool handshaking = false;
+  int available() override {
+    const int count = WiFiClient::available();
+    if (handshaking && count == 0) delay(1);
+    return count;
+  }
+};
+MqttNetwork espClient ;
 PubSubClient MQTT_Client ( espClient ) ;
 int Mqtt_stateIDX = 123;
 

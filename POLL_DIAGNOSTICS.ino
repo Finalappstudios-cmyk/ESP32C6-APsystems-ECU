@@ -39,10 +39,11 @@ bool pollDiagStore(const PollDiagRecord &record) {
 }
 void pollDiagAppendRow(String &out, const PollDiagRecord &r, const char *storage) {
   char line[240];
-  snprintf(line, sizeof(line), "%s,%lu,%lu,%lld,%.39s,%u,%.4s,%u,%lu,%lu,%u,%u,%04X,%04X,%04X,%04X,%04X,%04X",
+  snprintf(line, sizeof(line), "%s,%lu,%lu,%lld,%.39s,%u,%.4s,%u,%lu,%lu,%u,%u,%04X,%04X,%06lX,%06lX,%06lX,%06lX",
     storage, (unsigned long)r.sequence, (unsigned long)r.boot, (long long)r.localEpoch,
     r.firmware, r.inverter, r.serialTail, r.attempt, (unsigned long)r.startedMs,
-    (unsigned long)r.elapsedMs, r.txOk, r.result, r.pan, r.source, r.replyMask, r.wantedMask, r.acceptedMask, r.roundMask);
+    (unsigned long)r.elapsedMs, r.txOk, r.result, r.pan, r.source, (unsigned long)r.replyMask, (unsigned long)r.wantedMask,
+    (unsigned long)r.acceptedMask, (unsigned long)r.roundMask);
   out += line;
   for (size_t i = 0; i < PD_COUNT; ++i) {
     snprintf(line, sizeof(line), ",%lu", (unsigned long)r.counters[i]); out += line;
@@ -78,8 +79,8 @@ void pollDiagnosticsSetEnabled(bool enabled) {
 void pollDiagnosticsAccepted(int which) {
   if (!pollDiagEnabled) return;
   portENTER_CRITICAL(&pollDiagMux);
-  if (pollDiagActive && which >= 0 && which < 9) {
-    pollDiagCurrent.acceptedMask |= 1U << which;
+  if (pollDiagActive && which >= 0 && which < YC600_MAX_NUMBER_OF_INVERTERS) {
+    pollDiagCurrent.acceptedMask |= inverterBit(which);
     ++pollDiagTotals[PD_ACCEPTED];
   }
   portEXIT_CRITICAL(&pollDiagMux);
@@ -110,14 +111,14 @@ void pollDiagnosticsRaw(uint16_t pan, uint16_t source) {
 void pollDiagnosticsReply(int which) {
   if (!pollDiagEnabled) return;
   portENTER_CRITICAL(&pollDiagMux);
-  if (pollDiagActive && which >= 0 && which < 9) {
-    pollDiagCurrent.replyMask |= 1U << which;
+  if (pollDiagActive && which >= 0 && which < YC600_MAX_NUMBER_OF_INVERTERS) {
+    pollDiagCurrent.replyMask |= inverterBit(which);
     if (which == pollDiagCurrent.inverter) ++pollDiagTotals[PD_TARGET_ASDU];
   }
   portEXIT_CRITICAL(&pollDiagMux);
 }
 
-void pollDiagnosticsStart(int which, uint8_t attempt, uint16_t wantedMask) {
+void pollDiagnosticsStart(int which, uint8_t attempt, InverterMask wantedMask) {
   if (!pollDiagEnabled) return;
   portENTER_CRITICAL(&pollDiagMux);
   const uint32_t generation = pollDiagGeneration;
@@ -125,13 +126,13 @@ void pollDiagnosticsStart(int which, uint8_t attempt, uint16_t wantedMask) {
   uint16_t pan = 0, source = 0;
   apsRadioLoadPeer(Inv_Prop[which].invSerial, &pan, &source);
   PollDiagRecord r = {};
-  r.magic = 0x50443131; r.version = 2; r.size = sizeof(r);
+  r.magic = 0x50443131; r.version = 3; r.size = sizeof(r);
   r.boot = pollDiagBoot; r.startedMs = millis();
   r.localEpoch = timeRetrieved ? (int64_t)ecuNow() : 0;
   strlcpy(r.firmware, VERSION, sizeof(r.firmware));
   if (strlen(Inv_Prop[which].invSerial) == 12)
     strlcpy(r.serialTail, Inv_Prop[which].invSerial + 8, sizeof(r.serialTail));
-  r.wantedMask = wantedMask ? wantedMask : (1U << which);
+  r.wantedMask = wantedMask ? wantedMask : inverterBit(which);
   r.inverter = which; r.attempt = attempt; r.pan = pan; r.source = source;
   portENTER_CRITICAL(&pollDiagMux);
   pollDiagCurrent = r;
@@ -140,7 +141,7 @@ void pollDiagnosticsStart(int which, uint8_t attempt, uint16_t wantedMask) {
   portEXIT_CRITICAL(&pollDiagMux);
 }
 
-void pollDiagnosticsFinish(bool txOk, int result, uint16_t roundMask) {
+void pollDiagnosticsFinish(bool txOk, int result, InverterMask roundMask) {
   if (!pollDiagEnabled) return;
   portENTER_CRITICAL(&pollDiagMux);
   if (pollDiagActive) {

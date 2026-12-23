@@ -34,7 +34,7 @@ void setup() {
   inverterCount = readInverterfiles();
   preferences.begin(POWER_LIMIT_NAMESPACE, false); //open preferences for r/w
 
-   for(int z=0; z < 9; z++)
+   for(int z=0; z < YC600_MAX_NUMBER_OF_INVERTERS; z++)
    {
     String key = "maxPwr" + String(z);
     desiredThrottle[z] = loadSlotLimit(preferences, key.c_str(), Inv_Prop[z].invSerial);
